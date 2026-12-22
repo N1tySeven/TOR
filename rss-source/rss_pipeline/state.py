@@ -57,6 +57,33 @@ def plan_queries(day, departments, types, method=None):
     ]
 
 
+def plan_subdept_queries(day, dept_id, sub_depts, types, method=None):
+    """Plan sub-department queries while keeping parent dept_id for announcement_id dedupe."""
+    if date.fromisoformat(day).isoformat() != day or not sub_depts or not types:
+        raise ValueError("expected ISO date and non-empty scope")
+    if not re.fullmatch(r"[A-Za-z]?[0-9]{1,32}", dept_id or ""):
+        raise ValueError(f"Unsupported deptId: {dept_id}")
+    invalid = [s for s in sub_depts if not re.fullmatch(r"[A-Za-z]?[0-9]{4,20}", s)]
+    if invalid:
+        raise ValueError(f"Unsupported deptsubId (expected 4-20 chars): {invalid}")
+    if any(not re.fullmatch("[0-9A-Z]{2}", t) for t in types) or (
+        method and not re.fullmatch("[0-9]{2}", method)
+    ):
+        raise ValueError("invalid filter")
+    return [
+        {
+            "day": day,
+            "dept_id": dept_id,
+            "deptsub_id": s,
+            "type": t,
+            "method": method or "",
+            "filter_version": 1,
+        }
+        for s in dict.fromkeys(sub_depts)
+        for t in dict.fromkeys(types)
+    ]
+
+
 def query_key(q):
     return digest(canonical(q))
 

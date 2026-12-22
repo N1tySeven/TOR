@@ -2,7 +2,11 @@
 
 import json
 import hashlib
-from minio.error import S3Error
+try:
+    from minio.error import S3Error
+except ImportError:
+    class S3Error(Exception):
+        code = ""
 
 
 def read(sink, key, hash_only=False):

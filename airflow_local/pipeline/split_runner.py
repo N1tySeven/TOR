@@ -98,6 +98,21 @@ def pin(root, consumer, run, store):
             codes = [r["dept_code"] for r in csv.DictReader(f)]
         result["departments"] = sorted(c for c in codes if re.fullmatch(r"[0-9]{4,5}", c))
         result["unsupported_departments"] = sorted(set(codes) - set(result["departments"]))
+        sub_selection = identifiers.select(store, identifiers.SUB, root / consumer / "registry-inputs")
+        sub_departments = {}
+        if sub_selection["unique_count"]:
+            rel_path = Path(sub_selection["directory"]) / "relationships.csv"
+            with rel_path.open(encoding="utf-8", newline="") as f:
+                for r in csv.DictReader(f):
+                    dept_code = r["dept_code"].strip()
+                    sub_code = r["sub_dept_code"].strip()
+                    if re.fullmatch(r"[A-Za-z]?[0-9]{4,20}", sub_code):
+                        sub_departments.setdefault(dept_code, set()).add(sub_code)
+            result["sub_selection"] = sub_selection
+            result["sub_departments"] = {k: sorted(v) for k, v in sub_departments.items()}
+        else:
+            result["sub_selection"] = None
+            result["sub_departments"] = {}
     write_json(path, result)
     print(f"REGISTRY_PIN consumer={consumer} type={kind} ids={selection['unique_count']}"
           f" contributions={len(selection['contributions'])}", flush=True)
@@ -176,20 +191,30 @@ def process_dbd(root, run, day, mode, store, bucket, limit):
     print("SPLIT_DBD_RESULT " + json.dumps(result), flush=True)
 
 
-def rss_jobs(day, start, departments, types, done, daily_limit, history_limit):
+def rss_jobs(day, start, departments, types, done, daily_limit, history_limit, *, newest_first=False):
     today, first = date.fromisoformat(day), date.fromisoformat(start)
-    if first > today or not 1 <= daily_limit <= 100 or not 0 <= history_limit <= 100:
+    if first > today or not 1 <= daily_limit <= 10000 or not 0 <= history_limit <= 10000:
         raise ValueError("Invalid historical start or test query limits")
     jobs = [(day, dept, kind) for dept in sorted(set(departments)) for kind in types
             if (day, dept, kind) not in done][:daily_limit]
     historical = []
-    while first < today and len(historical) < history_limit:
-        old = first.isoformat()
-        for dept in sorted(set(departments)):
-            for kind in types:
-                if (old, dept, kind) not in done and len(historical) < history_limit:
-                    historical.append((old, dept, kind))
-        first += timedelta(days=1)
+    if newest_first:
+        cur = today - timedelta(days=1)
+        while cur >= first and len(historical) < history_limit:
+            old = cur.isoformat()
+            for dept in sorted(set(departments)):
+                for kind in types:
+                    if (old, dept, kind) not in done and len(historical) < history_limit:
+                        historical.append((old, dept, kind))
+            cur -= timedelta(days=1)
+    else:
+        while first < today and len(historical) < history_limit:
+            old = first.isoformat()
+            for dept in sorted(set(departments)):
+                for kind in types:
+                    if (old, dept, kind) not in done and len(historical) < history_limit:
+                        historical.append((old, dept, kind))
+            first += timedelta(days=1)
     return jobs + historical
 
 
@@ -206,6 +231,11 @@ def process_rss(root, run, day, mode, client, bucket, start, daily_limit, histor
         actual = sorted(r["dept_code"] for r in csv.DictReader(f) if re.fullmatch(r"[0-9]{4,5}", r["dept_code"]))
     if actual != chosen["departments"]:
         raise ValueError("Pinned DeptCode Registry values changed")
+    sub_selection = chosen.get("sub_selection")
+    if sub_selection:
+        rel_path = Path(sub_selection["directory"]) / "relationships.csv"
+        if digest(rel_path) != sub_selection["files"]["relationships.csv"]["sha256"]:
+            raise ValueError("Pinned SubDeptCode Registry SHA mismatch")
     root_rss = root / "rss"
     bas = root_rss / "history-start.json"
     if bas.exists():
@@ -218,7 +248,8 @@ def process_rss(root, run, day, mode, client, bucket, start, daily_limit, histor
     with sqlite3.connect(root_rss / "work.sqlite3") as db:
         db.execute("create table if not exists completed(day text,dept text,type text,status text,report text,primary key(day,dept,type))")
         done = set(db.execute("select day,dept,type from completed"))
-        jobs = rss_jobs(day, start, chosen["departments"], ["15", "D0"], done, daily_limit, history_limit)
+        jobs = rss_jobs(day, start, chosen["departments"], ["15", "D0"], done, daily_limit, history_limit,
+                        newest_first=True)
         sys.path.insert(0, os.environ["PIPELINE_RSS_SOURCE"])
         from rss_pipeline.run import Fixtures, Live, execute, MinioStorageSink
         from rss_pipeline.state import plan_queries
@@ -230,21 +261,36 @@ def process_rss(root, run, day, mode, client, bucket, start, daily_limit, histor
                   else Fixtures() if mode == "fixture" else Live())
         sink = MinioStorageSink(client, bucket)
         reports = []
+        subdepts_by_dept = chosen.get("sub_departments") or None
+        cooldown_waits = 3 if mode == "live" else 0
+        paused_resumable = False
         for query_day in dict.fromkeys(j[0] for j in jobs):
             group = [j for j in jobs if j[0] == query_day]
             queries = [plan_queries(d, [dept], [kind])[0] for d, dept, kind in group]
-            report = execute(root_rss / "collector", queries, source, sink)
+            report = execute(root_rss / "collector", queries, source, sink,
+                             subdepts_by_dept=subdepts_by_dept,
+                             max_cooldown_waits=cooldown_waits)
             reports.append({"day": query_day, "queries": len(group), "verified": report["verified"],
-                            "status": report["status"], "source_coverage_complete": report["source_coverage_complete"]})
+                            "status": report["status"], "source_coverage_complete": report["source_coverage_complete"],
+                            "drilled_down_queries": report.get("drilled_down_queries", 0)})
             if not report["collection_complete"] or not report["published_to_minio"]:
+                blockers = report.get("blocking_queries", [])
+                if (not report.get("unverified")
+                        and blockers
+                        and all(b.get("status") in ("pending", "retry_wait") for b in blockers)):
+                    paused_resumable = True
+                    break
                 raise ValueError(f"RSS partial coverage/download failure for {query_day}; resume from checkpoints")
             db.executemany("insert or replace into completed values(?,?,?,?,?)",
                            [(d, dept, kind, report["status"], report["run_id"]) for d, dept, kind in group])
             db.commit()
     result = {"day": day, "selection_id": selected["selection_id"], "departments": len(chosen["departments"]),
-              "unsupported_departments": chosen["unsupported_departments"], "jobs": len(jobs), "reports": reports}
+              "unsupported_departments": chosen["unsupported_departments"], "jobs": len(jobs), "reports": reports,
+              "paused_resumable": paused_resumable}
     write_json(path.with_name(path.stem + "-result.json"), result)
     print("SPLIT_RSS_RESULT " + json.dumps(result), flush=True)
+    if paused_resumable:
+        sys.exit(99)
 
 
 def main():

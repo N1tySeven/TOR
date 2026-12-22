@@ -55,23 +55,31 @@ class Pause(Exception):
 
 
 class Live:
-    def __init__(self):
+    def __init__(self, rss_interval=2.5, doc_interval=0.5):
         self.session = requests.Session()
         self.session.headers.update(RSS_HEADERS)
-        self.next = 0
+        self.rss_interval = rss_interval
+        self.doc_interval = doc_interval
+        self.next_rss = 0.0
+        self.next_doc = 0.0
 
     def get(self, url):
+        is_rss = "EPROCRssFeedWeb" in url
         for _ in range(5):
             if not allowed_url(url):
                 raise ValueError("blocked URL")
-            time.sleep(max(0, self.next - time.monotonic()))
+            next_at = self.next_rss if is_rss else self.next_doc
+            time.sleep(max(0, next_at - time.monotonic()))
             now = datetime.now(ICT)
             if "08:29" <= now.strftime("%H:%M") < "17:01":
                 raise Pause(
                     (now.replace(hour=17, minute=1, second=1) - now).total_seconds(),
                     "window",
                 )
-            self.next = time.monotonic() + 2.5
+            if is_rss:
+                self.next_rss = time.monotonic() + self.rss_interval
+            else:
+                self.next_doc = time.monotonic() + self.doc_interval
             with self.session.get(
                 url, timeout=(10, 30), allow_redirects=False, stream=True, verify=True
             ) as r:
@@ -92,11 +100,14 @@ class Live:
 
     def feed(self, q):
         params = {
-            "deptId": q["dept_id"],
             "anounceType": q["type"],
             "announceDate": q["day"].replace("-", ""),
         }
-        if q["method"]:
+        if q.get("deptsub_id"):
+            params["deptsubId"] = q["deptsub_id"]
+        else:
+            params["deptId"] = q["dept_id"]
+        if q.get("method"):
             params["methodId"] = q["method"]
         return self.get(requests.Request("GET", URL, params=params).prepare().url)
 

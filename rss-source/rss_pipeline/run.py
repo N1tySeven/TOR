@@ -11,7 +11,7 @@ from contextlib import closing
 from pathlib import Path
 from filelock import FileLock
 from . import ROOT
-from .state import connect, plan_queries, register, save_feed
+from .state import connect, plan_queries, plan_subdept_queries, register, save_feed
 from .feed import Live, Pause, retry_seconds
 from .bundles import fetch_files, stage_bundle
 from .identity import SOURCE
@@ -46,81 +46,153 @@ def start(db, ctx, queries, mode):
                 )
 
 
-def process(db, ctx, source):
+def process(db, ctx, source, *, max_cooldown_waits=0, deadline=None):
+    cooldown_waits = 0
     for table, field in (("queries", "id"), ("downloads", "q")):
-        jobs = db.execute(
-            f"""SELECT * FROM {table} WHERE {field} IN
-           (SELECT q FROM run_queries WHERE run=?) AND status IN ('pending','retry_wait')
-           AND next_retry_at<=? ORDER BY rowid""",
-            (ctx.run_id, time.time()),
-        ).fetchall()
-        for job in jobs:
-            if db.execute(
-                "SELECT 1 FROM cooldown WHERE until>?", (time.time(),)
-            ).fetchone():
-                return
-            key = job["id"]
-            with db:
-                db.execute(
-                    f"UPDATE {table} SET status='running',tries=tries+1 WHERE id=?",
-                    (key,),
-                )
-            try:
-                if table == "queries":
-                    q = json.loads(job["params"])
-                    save_feed(db, q, source.feed(q))
-                else:
-                    item = json.loads(job["item"])
-                    cache = ctx.source_output / ".partial" / str(key)
-                    files = fetch_files(item["links"], cache, source.get)
-                    path = stage_bundle(item, files, ctx.source_output)
-                    with db:
-                        db.execute(
-                            "INSERT OR IGNORE INTO deliveries(day,rid,version) VALUES(?,?,?)",
-                            (ctx.partition_key, job["rid"], path.name),
-                        )
-                        db.execute(
-                            "UPDATE downloads SET status='done',version=?,error=NULL WHERE id=?",
-                            (path.name, key),
-                        )
-                    for url in files:
-                        from .identity import digest
-
-                        cached = cache / digest(url.encode())
-                        cached.unlink(missing_ok=True)
-                        cached.with_suffix(".sha").unlink(missing_ok=True)
-                    if not any(cache.iterdir()):
-                        cache.rmdir()
-            except (OSError, ValueError, Pause) as exc:
-                pause = isinstance(exc, Pause)
-                window = pause and str(exc) == "window"
-                error = str(exc) if pause else type(exc).__name__
-                tries = job["tries"] + int(not window)
-                until = time.time() + max(
-                    exc.delay if pause else 0, retry_seconds(None, max(tries, 1))
-                )
-                status = "retry_wait" if window or tries < 4 else "failed"
+        while True:
+            jobs = db.execute(
+                f"""SELECT * FROM {table} WHERE {field} IN
+               (SELECT q FROM run_queries WHERE run=?) AND status IN ('pending','retry_wait')
+               AND next_retry_at<=? ORDER BY rowid""",
+                (ctx.run_id, time.time()),
+            ).fetchall()
+            if not jobs:
+                break
+            paused = False
+            for job in jobs:
+                if db.execute(
+                    "SELECT 1 FROM cooldown WHERE until>?", (time.time(),)
+                ).fetchone():
+                    return
+                key = job["id"]
                 with db:
                     db.execute(
-                        f"UPDATE {table} SET status=?,error=?,next_retry_at=?,tries=? WHERE id=?",
-                        (status, error, until, tries, key),
+                        f"UPDATE {table} SET status='running',tries=tries+1 WHERE id=?",
+                        (key,),
                     )
-                    db.execute(
-                        "INSERT INTO events(job,status,error) VALUES(?,?,?)",
-                        (f"{table}:{key}", status, error),
+                try:
+                    if table == "queries":
+                        q = json.loads(job["params"])
+                        save_feed(db, q, source.feed(q))
+                    else:
+                        item = json.loads(job["item"])
+                        cache = ctx.source_output / ".partial" / str(key)
+                        files = fetch_files(item["links"], cache, source.get)
+                        path = stage_bundle(item, files, ctx.source_output)
+                        with db:
+                            db.execute(
+                                "INSERT OR IGNORE INTO deliveries(day,rid,version) VALUES(?,?,?)",
+                                (ctx.partition_key, job["rid"], path.name),
+                            )
+                            db.execute(
+                                "UPDATE downloads SET status='done',version=?,error=NULL WHERE id=?",
+                                (path.name, key),
+                            )
+                        for url in files:
+                            from .identity import digest
+
+                            cached = cache / digest(url.encode())
+                            cached.unlink(missing_ok=True)
+                            cached.with_suffix(".sha").unlink(missing_ok=True)
+                        if not any(cache.iterdir()):
+                            cache.rmdir()
+                except (OSError, ValueError, Pause) as exc:
+                    pause = isinstance(exc, Pause)
+                    window = pause and str(exc) == "window"
+                    error = str(exc) if pause else type(exc).__name__
+                    tries = job["tries"] + int(not window)
+                    wait = max(
+                        exc.delay if pause else 0, retry_seconds(None, max(tries, 1))
                     )
+                    if (
+                        pause
+                        and not window
+                        and cooldown_waits < max_cooldown_waits
+                        and (deadline is None or (time.monotonic() + wait) < deadline)
+                    ):
+                        cooldown_waits += 1
+                        time.sleep(wait)
+                        with db:
+                            db.execute(
+                                f"UPDATE {table} SET status='pending',error=?,next_retry_at=0,tries=? WHERE id=?",
+                                (error, tries, key),
+                            )
+                            db.execute(
+                                "INSERT INTO events(job,status,error) VALUES(?,?,?)",
+                                (f"{table}:{key}", "cooldown_wait", error),
+                            )
+                        paused = True
+                        break
+                    until = time.time() + wait
+                    status = "retry_wait" if window or tries < 4 else "failed"
+                    with db:
+                        db.execute(
+                            f"UPDATE {table} SET status=?,error=?,next_retry_at=?,tries=? WHERE id=?",
+                            (status, error, until, tries, key),
+                        )
+                        db.execute(
+                            "INSERT INTO events(job,status,error) VALUES(?,?,?)",
+                            (f"{table}:{key}", status, error),
+                        )
+                        if pause:
+                            db.execute("INSERT INTO cooldown VALUES(?,?)", (until, error))
                     if pause:
-                        db.execute("INSERT INTO cooldown VALUES(?,?)", (until, error))
-                if pause:
-                    return
+                        return
+            if not paused:
+                break
 
 
-def execute(root, queries, source, sink, mode="resume"):
+def _drilldown_subdepts(db, ctx, subdepts_by_dept):
+    rows = db.execute(
+        """SELECT q.id, q.params,
+           (SELECT expected FROM attempts WHERE q=q.id ORDER BY id DESC LIMIT 1) AS expected,
+           (SELECT received FROM attempts WHERE q=q.id ORDER BY id DESC LIMIT 1) AS received
+        FROM queries q
+        JOIN run_queries rq ON rq.q = q.id
+        WHERE rq.run = ? AND q.status = 'coverage_gap'""",
+        (ctx.run_id,),
+    ).fetchall()
+    drilled_parent_ids = set()
+    added = 0
+    for row in rows:
+        expected, received = row["expected"], row["received"]
+        if expected is None or received is None or received <= 0 or received >= expected:
+            continue
+        q = json.loads(row["params"])
+        if q.get("deptsub_id"):
+            continue
+        sub_depts = subdepts_by_dept.get(q["dept_id"])
+        if not sub_depts:
+            continue
+        child_queries = plan_subdept_queries(
+            q["day"], q["dept_id"], sub_depts, [q["type"]], q.get("method") or None
+        )
+        with db:
+            for cq in child_queries:
+                ckey = register(db, cq)
+                db.execute("INSERT OR IGNORE INTO run_queries VALUES(?,?)", (ctx.run_id, ckey))
+                added += 1
+        drilled_parent_ids.add(row["id"])
+    return drilled_parent_ids, added
+
+
+def execute(
+    root,
+    queries,
+    source,
+    sink,
+    mode="resume",
+    *,
+    subdepts_by_dept=None,
+    max_cooldown_waits=0,
+    max_runtime_seconds=None,
+):
     if not queries or len({q["day"] for q in queries}) != 1:
         raise ValueError("one nonempty day per run")
     day = queries[0]["day"]
     root = root.resolve()
     root.mkdir(parents=True, exist_ok=True)
+    deadline = (time.monotonic() + max_runtime_seconds) if max_runtime_seconds else None
     with (
         FileLock(str(root / "writer.lock"), timeout=0),
         closing(connect(root / "collector.sqlite3")) as db,
@@ -138,7 +210,18 @@ def execute(root, queries, source, sink, mode="resume"):
         )
         ctx.source_output.mkdir(exist_ok=True)
         start(db, ctx, queries, mode)
-        process(db, ctx, source)
+        process(db, ctx, source, max_cooldown_waits=max_cooldown_waits, deadline=deadline)
+        drilled_parent_ids = set()
+        if subdepts_by_dept:
+            drilled_parent_ids, added = _drilldown_subdepts(db, ctx, subdepts_by_dept)
+            if added:
+                process(
+                    db,
+                    ctx,
+                    source,
+                    max_cooldown_waits=max_cooldown_waits,
+                    deadline=deadline,
+                )
         if not sink.health_check().healthy:
             raise RuntimeError("storage not available")
         c = RSSConnector(ctx.source_output, root / "collector.sqlite3")
@@ -147,6 +230,7 @@ def execute(root, queries, source, sink, mode="resume"):
         summary = IngestionOrchestrator(c, sink, state).run_once(ctx)
         reconcile(db, ctx, c, sink)
         result = report(db, ctx, summary.discovered)
+        result["drilled_down_queries"] = len(drilled_parent_ids)
         result["backend"] = sink.backend_name
         if summary.failed:
             result["status"] = "partial"
