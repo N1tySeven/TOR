@@ -1,0 +1,60 @@
+name: egp-3dag-registry-lab
+services:
+  airflow-scheduler:
+    healthcheck:
+      timeout: 30s
+  airflow-dag-processor:
+    healthcheck:
+      timeout: 30s
+  airflow-triggerer:
+    healthcheck:
+      timeout: 30s
+  minio:
+    image: minio/minio:RELEASE.2025-09-07T16-13-09Z
+    command: server /data --console-address ":9001"
+    env_file: ./minio.env
+    ports:
+      - "127.0.0.1:${MINIO_API_PORT:-39000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-39001}:9001"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail --silent http://localhost:9000/minio/health/live >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+  airflow-worker:
+    healthcheck:
+      timeout: 30s
+    mem_limit: 1650m
+    cpus: 3
+    shm_size: 256m
+    image: egp-airflow-portable-worker:3.4.1
+    build:
+      context: ./portable
+      dockerfile: Dockerfile
+    environment:
+      AIRFLOW__CELERY__WORKER_CONCURRENCY: "2"
+      PIPELINE_RUNTIME: /opt/pipeline-runtime
+      PIPELINE_EXISTING_CSV_DIR: /opt/pipeline-input
+      PIPELINE_MINIO_ENV: /run/minio.env
+      PIPELINE_MINIO_ENDPOINT: minio:9000
+      PIPELINE_RSS_SOURCE: /opt/rss-source
+      PIPELINE_RSS_MINIO_ENV: /run/minio.env
+      PIPELINE_RSS_MINIO_ENDPOINT: minio:9000
+      PIPELINE_RSS_MINIO_TLS: "0"
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - ../EGP/batch_file_pipeline:/opt/pipeline/EGP/batch_file_pipeline:ro
+      - ../DBD/dbd_search.py:/opt/pipeline/DBD/dbd_search.py:ro
+      - ../DBD/html_to_pdf.py:/opt/pipeline/DBD/html_to_pdf.py:ro
+      - ../DBD/src:/opt/pipeline/DBD/src:ro
+      - ../DBD/ingestion_pipeline:/opt/pipeline/DBD/ingestion_pipeline:ro
+      - ./pipeline:/opt/pipeline/runner:ro
+      - ./runtime:/opt/pipeline-runtime
+      - ./inputs:/opt/pipeline-input:ro
+      - ./minio.env:/run/minio.env:ro
+      - ../rss-source:/opt/rss-source:ro
+volumes:
+  minio-data:
