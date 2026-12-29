@@ -41,6 +41,7 @@ class State:
                        'ON companies(last_status, tax_id)')
             db.execute('CREATE INDEX IF NOT EXISTS idx_checks_tax_id '
                        'ON checks(tax_id, id)')
+            db.execute('CREATE INDEX IF NOT EXISTS idx_checks_artifact ON checks(artifact_dir)')
 
     @contextmanager
     def connect(self):

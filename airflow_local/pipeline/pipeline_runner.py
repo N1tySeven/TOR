@@ -90,7 +90,8 @@ def successful_bundles(batch: Batch):
             or summary["total"] != summary["processed"]):
         raise ValueError("DBD fetch incomplete or failed; publish was not started")
     manifests = sorted((batch.observations / batch.date).glob("*/*/manifest.json"))
-    expected = summary["processed"] - summary.get("skipped_no_exact_match", 0)
+    expected = (summary["processed"] - summary.get("skipped_no_exact_match", 0)
+                - summary.get("profile_not_found", 0))
     if len(manifests) != expected:
         raise ValueError("DBD success count does not match complete observation bundles")
     return manifests
@@ -267,47 +268,40 @@ def dbd_fetch(batch: Batch):
     print(f"DBD completed with {len(manifests)} successful bundles")
 
 
-def minio_config(batch: Batch, bucket=None):
+def minio_config(batch: Batch, bucket=None, *, target=None):
     from dotenv import dotenv_values
-    settings = dotenv_values(os.environ["PIPELINE_MINIO_ENV"], encoding="utf-8-sig")
+    settings = target.credentials if target else dotenv_values(os.environ["PIPELINE_MINIO_ENV"], encoding="utf-8-sig")
     keys = {key: settings.get(key) for key in ("MINIO_ACCESS_KEY", "MINIO_SECRET_KEY")}
     if not all(keys.values()):
         raise ValueError("Missing credentials in mounted MinIO settings")
-    endpoint = os.environ["PIPELINE_MINIO_ENDPOINT"]
+    endpoint = target.endpoint if target else os.environ["PIPELINE_MINIO_ENDPOINT"]
     return {
         "output": batch.observations, "structured_output": batch.dbd / "structured",
         "state": batch.dbd / "ingest-state.sqlite3", "credentials": keys,
-        "storage": {"backend": "minio", "endpoint": endpoint, "secure": False, "bucket": bucket or DBD_BUCKET},
+        "storage": {"backend": "minio", "endpoint": endpoint, "secure": target.secure if target else False,
+                    "bucket": bucket or DBD_BUCKET},
     }
 
 
-def publish_minio(batch: Batch, *, include_egp=True, dbd_bucket=None):
+def publish_minio(batch: Batch, *, include_egp=True, dbd_bucket=None, target=None):
     from EGP.batch_file_pipeline.publish_minio import BUCKET, MinioStore, publish_batch
     from dbd_pipeline.storage import ingest, sink_for
-    from minio.error import S3Error
-
     verify_clean_revision(batch)
     if not batch.ready.is_file():
         raise ValueError("DBD fetch did not write a success receipt")
     manifests = successful_bundles(batch)
     bucket = dbd_bucket or DBD_BUCKET
-    cfg = minio_config(batch, bucket)
+    if target is not None:
+        if include_egp or bucket != target.dbd or not (bucket == "dbd-raw" or bucket.startswith("dbd-split-test-fixture-")):
+            raise ValueError("Invalid split DBD destination")
+    elif bucket != DBD_BUCKET and not bucket.startswith("dbd-split-test-"):
+        raise ValueError("Unexpected non-test DBD bucket configured")
+    cfg = minio_config(batch, bucket, target=target)
+    if cfg["storage"]["bucket"] != bucket:
+        raise ValueError("DBD storage bucket mismatch")
     sink = sink_for(cfg)
     if manifests:
-        if not sink.client.bucket_exists(bucket):
-            sink.client.make_bucket(bucket)
-        try:
-            sink.client.get_bucket_policy(bucket)
-        except S3Error as exc:
-            if exc.code != "NoSuchBucketPolicy":
-                raise
-        else:
-            raise ValueError("DBD test bucket has a configured policy")
-        n = sink.client.get_bucket_notification(bucket)
-        if any((n.cloud_func_config_list, n.queue_config_list, n.topic_config_list)):
-            raise ValueError("DBD test bucket has configured notifications")
-    if cfg["storage"]["bucket"] != bucket or not (bucket == DBD_BUCKET or bucket.startswith("dbd-split-test-")):
-        raise ValueError("Unexpected non-test DBD bucket configured")
+        check_dbd_bucket(sink, bucket)
     result = {"status": "published", "bucket": bucket, "records": len(manifests)}
     if include_egp:
         if BUCKET != EGP_BUCKET:
@@ -323,6 +317,24 @@ def publish_minio(batch: Batch, *, include_egp=True, dbd_bucket=None):
         raise RuntimeError("DBD ingestion failed; inspect MinIO test ingestion logs")
     record_dbd_delivery(batch)
     return result
+
+
+def check_dbd_bucket(sink, bucket):
+    from minio.error import S3Error
+    if not bucket or sink.bucket != bucket:
+        raise ValueError("DBD storage bucket mismatch")
+    if not sink.client.bucket_exists(bucket):
+        sink.client.make_bucket(bucket)
+    try:
+        sink.client.get_bucket_policy(bucket)
+    except S3Error as exc:
+        if exc.code != "NoSuchBucketPolicy":
+            raise
+    else:
+        raise ValueError("DBD bucket has a configured policy")
+    n = sink.client.get_bucket_notification(bucket)
+    if any((n.cloud_func_config_list, n.queue_config_list, n.topic_config_list)):
+        raise ValueError("DBD bucket has configured notifications")
 
 
 def main():

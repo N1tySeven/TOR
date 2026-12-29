@@ -16,6 +16,9 @@ from .state import now
 def classify_exception(exc):
     """Return (category, HTTP status, retryable) without persisting secrets."""
     status = getattr(getattr(exc, 'response', None), 'status_code', None)
+    from dbd_search import ProfileNotFoundError
+    if isinstance(exc, ProfileNotFoundError):
+        return 'profile_not_found', status or 404, True
     if status == 429:
         return 'rate_limited', status, True
     if status in (401, 403):
@@ -92,8 +95,12 @@ def sync(state, path, limit=0):
 def fetch_raw(tax):
     from dbd_search import search_company, fetch_company_details
     raw = search_company(tax)
-    matches = [r for r in raw.get('contents', []) if r.get('jpNo') == tax]
-    if len(matches) != 1: raise ValueError('No exact company match')
+    if (not isinstance(raw, dict) or not isinstance(raw.get('contents'), list)
+            or any(not isinstance(r, dict) or not r.get('jpNo') for r in raw['contents'])):
+        raise ValueError('Invalid company search response')
+    matches = [r for r in raw['contents'] if r.get('jpNo') == tax]
+    if not matches: raise ValueError('No exact company match')
+    if len(matches) > 1: raise ValueError('Ambiguous company match')
     code = matches[0].get('jpTypeCode')
     if code is None: raise ValueError('Missing company type code')
     raw['details'] = fetch_company_details(tax, jp_type_code=str(code))
@@ -121,16 +128,22 @@ def collect_one(state, root, date, tax, fetcher=fetch_raw, renderer=render_pdf,
     (directory / 'company.json').write_text(canonical(normalized), encoding='utf-8')
     renderer(raw, directory)
     pdf = directory / 'profile.pdf'
-    if not pdf.is_file() or not pdf.read_bytes().startswith(b'%PDF-'): raise ValueError('Invalid PDF output')
-    files = {name: hashlib.sha256((directory / name).read_bytes()).hexdigest()
-             for name in ('raw.json', 'company.json', 'profile.pdf')}
+    if not pdf.is_file(): raise ValueError('Invalid PDF output')
+    with pdf.open('rb') as stream:
+        if stream.read(5) != b'%PDF-': raise ValueError('Invalid PDF output')
+    files = {}
+    for name in ('raw.json', 'company.json', 'profile.pdf'):
+        with (directory / name).open('rb') as stream:
+            files[name] = hashlib.file_digest(stream, 'sha256').hexdigest()
     manifest = {'schema_version': 'dbd-observation-v1', 'tax_id': tax, 'date': date,
                 'checked_at': checked, 'observation_id': observation, 'content_hash': digest,
                 'previous_hash': previous, 'files': files}
     if input_source is not None:
         manifest['source_input'] = input_source
     # Manifest is published last. Partial bundles are never ingested.
-    (directory / 'manifest.json').write_text(canonical(manifest), encoding='utf-8')
+    pending = directory / 'manifest.json.tmp'
+    pending.write_text(canonical(manifest), encoding='utf-8')
+    pending.replace(directory / 'manifest.json')
     status = state.success(
         tax, digest, checked, str(directory),
         profile_hash(raw['details']['profile']),

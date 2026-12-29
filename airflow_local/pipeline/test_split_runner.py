@@ -5,7 +5,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "DBD" / "src"))
 try:
-    from split_runner import pin, rss_jobs
+    from split_runner import pin, rss_jobs, rss_selected_departments
     import identifier_registry as registry
     from test_split_handoff import MemoryStore
 except ImportError:
@@ -36,6 +36,15 @@ class SplitRunnerTest(unittest.TestCase):
                 ("2026-12-20", "0806", "D0"),
             ],
         )
+
+    def test_rss_department_filter_cannot_add_unpinned_sources(self):
+        pinned = ["0101", "1503", "1607"]
+        self.assertEqual(rss_selected_departments(pinned, "1503"), ["1503"])
+        self.assertEqual(rss_selected_departments(pinned, "1607,1503"), ["1503", "1607"])
+        self.assertEqual(rss_selected_departments(pinned, ""), pinned)
+        for value in ("9999", "1503,9999", "1503,1503", "1503,,1607", "all"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                rss_selected_departments(pinned, value)
 
     def test_rss_pin_includes_sub_departments(self):
         self.assertIsNotNone(pin)

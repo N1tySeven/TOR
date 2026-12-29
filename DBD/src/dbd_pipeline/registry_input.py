@@ -43,7 +43,7 @@ def verify_registry_input(manifest_path, manifest_sha=None):
     return m
 
 
-def write_no_match_trace(manifest_path, tax_ids, target, manifest_sha=None):
+def write_no_match_trace(manifest_path, tax_ids, target, manifest_sha=None, *, statuses=None):
     m = verify_registry_input(manifest_path, manifest_sha)
     wanted = set(tax_ids)
     target = Path(target)
@@ -58,7 +58,8 @@ def write_no_match_trace(manifest_path, tax_ids, target, manifest_sha=None):
         for row in reader:
             if row["identifier_value"] in wanted:
                 linked.add(row["identifier_value"])
-                writer.writerow({**row, "lookup_status": "no_exact_match", "registry_selection_id": m["selection_id"]})
+                status = statuses[row["identifier_value"]] if statuses is not None else "no_exact_match"
+                writer.writerow({**row, "lookup_status": status, "registry_selection_id": m["selection_id"]})
                 count += 1
     if linked != wanted:
         raise ValueError("Registry misses do not match pinned input")

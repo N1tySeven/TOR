@@ -9,7 +9,11 @@ root = Path(__file__).resolve().parent.parent
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--random-passwords", action="store_true",
                     help="Use fresh random UI/MinIO passwords instead of convenience test defaults.")
+parser.add_argument("--enable-silo", action="store_true",
+                    help="Allow manual live runs with the repository .env; do not enable schedules.")
 args = parser.parse_args()
+if args.enable_silo and not (root.parent / ".env").is_file():
+    raise SystemExit("Missing repository .env; cannot enable SILO.")
 configs = {
     ".env": {
         "AIRFLOW_UID": os.getuid() if hasattr(os, "getuid") else 50000,
@@ -22,7 +26,7 @@ configs = {
         "MINIO_API_PORT": 39000,
         "MINIO_CONSOLE_PORT": 39001,
         "SPLIT_ENABLE_SCHEDULES": "false",
-        "SPLIT_ALLOW_LIVE": "false",
+        "SPLIT_ALLOW_LIVE": "true" if args.enable_silo else "false",
     },
     "minio.env": {
         "MINIO_ROOT_USER": "admin",

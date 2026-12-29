@@ -16,8 +16,9 @@ from zoneinfo import ZoneInfo
 
 repo = Path(__file__).absolute().parent.parent
 sys.path[:0] = [str(repo), str(repo / "DBD"), str(repo / "DBD" / "src")]
-from pipeline_runner import Batch, collect_catalog, resolve_catalog_batch, clean_csv, dbd_fetch, publish_minio
+from pipeline_runner import Batch, collect_catalog, resolve_catalog_batch, clean_csv
 from split_handoff import HandoffStore, publish
+from split_storage import resolve
 import identifier_registry as identifiers
 from EGP.batch_file_pipeline.catalog_update import mark_published
 
@@ -30,29 +31,22 @@ def write_json(path, data):
 
 
 def config():
-    from dotenv import dotenv_values
-    from minio import Minio
     mode = os.environ["SPLIT_MODE"]
     name = os.environ["SPLIT_NAMESPACE"]
-    if mode not in ("fixture", "live") or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?", name):
-        raise ValueError("Invalid split mode or namespace")
-    if not name.startswith(mode + "-"):
-        raise ValueError("Namespace must match fixture-/live- mode")
-    if mode == "live" and os.getenv("SPLIT_ALLOW_LIVE") != "true":
-        raise ValueError("Live split-source collection is disabled in E2E")
-    if os.environ["PIPELINE_MINIO_ENDPOINT"] != "minio:9000":
-        raise ValueError("Only isolated E2E MinIO is allowed")
-    settings = dotenv_values(os.environ["PIPELINE_MINIO_ENV"], encoding="utf-8-sig")
-    client = Minio("minio:9000", access_key=settings["MINIO_ACCESS_KEY"],
-                   secret_key=settings["MINIO_SECRET_KEY"], secure=False)
-    root = Path(os.environ["PIPELINE_RUNTIME"]) / "split-dags" / name
+    target = resolve(mode, name)
+    client = target.client()
+    root = Path(os.environ["PIPELINE_RUNTIME"]) / "split-dags"
+    if mode == "live":
+        # Never reuse receipts/pins from the former Docker-only live storage.
+        root = root / "silo" / hashlib.sha256(target.endpoint.encode()).hexdigest()[:16]
+    root = root / name
     run = os.environ["SPLIT_RUN_ID"]
     if not run:
         raise ValueError("Missing split run ID")
     day = os.getenv("SPLIT_DAY") or datetime.fromisoformat(os.environ["SPLIT_RUN_AT"]).astimezone(
         ZoneInfo("Asia/Bangkok")).date().isoformat()
     day = date.fromisoformat(day).isoformat()
-    return root, run, day, mode, HandoffStore(client, f"egp-split-test-{name}"), client, name
+    return root, run, day, mode, HandoffStore(client, target.egp), client, target
 
 
 def collect(root, run, day, mode, scenario):
@@ -175,19 +169,41 @@ class RegistryBatch:
         return self.runtime / "dbd" / "registry.sqlite3"
 
 
-def process_dbd(root, run, day, mode, store, bucket, limit):
-    if not 1 <= limit <= 100:
-        raise ValueError("DBD test limit must be 1–100")
+def process_dbd(root, run, day, mode, store, target, limit, batch_size=100, stage="legacy"):
+    from dbd_pipeline.storage import sink_for
+    from dbd_round import deliver_round, fetch_round, publish_round
+    from pipeline_runner import check_dbd_bucket, minio_config
+    if not ((mode == "fixture" and target.endpoint == "minio:9000"
+             and target.dbd.startswith("dbd-split-test-fixture-"))
+            or (mode == "live" and target.dbd == "dbd-raw")):
+        raise ValueError("Unexpected DBD destination")
+    if limit < 0 or not 1 <= batch_size <= 1000:
+        raise ValueError("Invalid DBD limits")
     chosen, path = read_pin(root, "dbd", run)
     selected = chosen["selection"]
     batch = RegistryBatch(root / "dbd", day, limit, selected["selection_id"], Path(selected["directory"]))
+    sink = None
+    if stage != "fetch":
+        sink = sink_for(minio_config(batch, target.dbd, target=target))
+        check_dbd_bucket(sink, target.dbd)
+    if mode == "live" and stage != "publish":
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as p:
+            os.environ["DBD_PDF_BROWSER"] = p.chromium.executable_path
     with fixture_dbd_context() if mode == "fixture" else nullcontext():
-        dbd_fetch(batch)
-        delivery = publish_minio(batch, include_egp=False, dbd_bucket=bucket)
+        if stage == "fetch":
+            delivery = fetch_round(batch, batch_size, delay=0 if mode == "fixture" else 0.5)
+        elif stage == "publish":
+            delivery = publish_round(batch, batch_size, sink)
+        else:
+            delivery = deliver_round(batch, batch_size, sink, delay=0 if mode == "fixture" else 1)
     summary = json.loads(batch.summary.read_text(encoding="utf-8"))
     result = {"day": day, "selection_id": batch.revision, "processed": summary["processed"],
-              "skipped": summary.get("skipped_no_exact_match", 0), **delivery}
-    write_json(path.with_name(path.stem + "-result.json"), result)
+              "skipped": summary.get("skipped_no_exact_match", 0),
+              "not_found": summary.get("not_found"), "ambiguous_match": summary.get("ambiguous_match"),
+              "profile_not_found": summary.get("profile_not_found", 0),
+              **delivery}
+    write_json(path.with_name(path.stem + ("-fetch-result.json" if stage == "fetch" else "-result.json")), result)
     print("SPLIT_DBD_RESULT " + json.dumps(result), flush=True)
 
 
@@ -218,7 +234,19 @@ def rss_jobs(day, start, departments, types, done, daily_limit, history_limit, *
     return jobs + historical
 
 
-def process_rss(root, run, day, mode, client, bucket, start, daily_limit, history_limit):
+def rss_selected_departments(pinned, requested):
+    """Narrow a manual RSS run without admitting codes absent from the Registry."""
+    if not requested:
+        return pinned
+    values = requested.split(",")
+    if (len(values) != len(set(values)) or not all(re.fullmatch(r"[0-9]{4,5}", d) for d in values)
+            or not set(values).issubset(pinned)):
+        raise ValueError("RSS department filter must contain distinct pinned numeric DeptCodes")
+    return sorted(values)
+
+
+def process_rss(root, run, day, mode, client, bucket, start, daily_limit, history_limit,
+                requested_departments=""):
     chosen, path = read_pin(root, "rss", run)
     if not chosen["departments"]:
         raise ValueError("No valid numeric DeptCode in handoffs")
@@ -231,6 +259,7 @@ def process_rss(root, run, day, mode, client, bucket, start, daily_limit, histor
         actual = sorted(r["dept_code"] for r in csv.DictReader(f) if re.fullmatch(r"[0-9]{4,5}", r["dept_code"]))
     if actual != chosen["departments"]:
         raise ValueError("Pinned DeptCode Registry values changed")
+    departments = rss_selected_departments(chosen["departments"], requested_departments)
     sub_selection = chosen.get("sub_selection")
     if sub_selection:
         rel_path = Path(sub_selection["directory"]) / "relationships.csv"
@@ -248,7 +277,7 @@ def process_rss(root, run, day, mode, client, bucket, start, daily_limit, histor
     with sqlite3.connect(root_rss / "work.sqlite3") as db:
         db.execute("create table if not exists completed(day text,dept text,type text,status text,report text,primary key(day,dept,type))")
         done = set(db.execute("select day,dept,type from completed"))
-        jobs = rss_jobs(day, start, chosen["departments"], ["15", "D0"], done, daily_limit, history_limit,
+        jobs = rss_jobs(day, start, departments, ["15", "D0"], done, daily_limit, history_limit,
                         newest_first=True)
         sys.path.insert(0, os.environ["PIPELINE_RSS_SOURCE"])
         from rss_pipeline.run import Fixtures, Live, execute, MinioStorageSink
@@ -284,7 +313,7 @@ def process_rss(root, run, day, mode, client, bucket, start, daily_limit, histor
             db.executemany("insert or replace into completed values(?,?,?,?,?)",
                            [(d, dept, kind, report["status"], report["run_id"]) for d, dept, kind in group])
             db.commit()
-    result = {"day": day, "selection_id": selected["selection_id"], "departments": len(chosen["departments"]),
+    result = {"day": day, "selection_id": selected["selection_id"], "departments": len(departments),
               "unsupported_departments": chosen["unsupported_departments"], "jobs": len(jobs), "reports": reports,
               "paused_resumable": paused_resumable}
     write_json(path.with_name(path.stem + "-result.json"), result)
@@ -295,11 +324,11 @@ def process_rss(root, run, day, mode, client, bucket, start, daily_limit, histor
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("step", choices=("collect", "clean", "publish-egp", "prepare-dbd", "dbd",
+    p.add_argument("step", choices=("collect", "clean", "publish-egp", "prepare-dbd", "dbd", "fetch-dbd", "publish-dbd",
                                     "prepare-rss", "rss"))
     step = p.parse_args().step
-    root, run, day, mode, store, client, name = config()
-    registry = identifiers.RegistryStore(client, "common-identifiers-test-" + name)
+    root, run, day, mode, store, client, target = config()
+    registry = identifiers.RegistryStore(client, target.registry)
     if step == "collect":
         collect(root, run, day, mode, os.getenv("SPLIT_SCENARIO", "initial"))
     elif step in ("clean", "publish-egp"):
@@ -319,12 +348,27 @@ def main():
     elif step.startswith("prepare-"):
         if pin(root, step.removeprefix("prepare-"), run, registry) is None:
             sys.exit(99)
-    elif step == "dbd":
-        process_dbd(root, run, day, mode, registry, "dbd-split-test-" + name, int(os.environ["SPLIT_DBD_LIMIT"]))
+    elif step in ("dbd", "fetch-dbd", "publish-dbd"):
+        process_dbd(root, run, day, mode, registry, target, int(os.environ["SPLIT_DBD_LIMIT"]),
+                    int(os.getenv("SPLIT_DBD_BATCH_SIZE", "100")),
+                    stage={"dbd": "legacy", "fetch-dbd": "fetch", "publish-dbd": "publish"}[step])
     else:
-        process_rss(root, run, day, mode, client, "rss-split-test-" + name, os.getenv("SPLIT_BACKFILL_START", ""),
-                    int(os.environ["SPLIT_RSS_DAILY_LIMIT"]), int(os.environ["SPLIT_RSS_HISTORY_LIMIT"]))
+        process_rss(root, run, day, mode, client, target.rss, os.getenv("SPLIT_BACKFILL_START", ""),
+                    int(os.environ["SPLIT_RSS_DAILY_LIMIT"]), int(os.environ["SPLIT_RSS_HISTORY_LIMIT"]),
+                    os.getenv("SPLIT_RSS_DEPARTMENTS", ""))
+
+
+def run_entrypoint(entrypoint, step):
+    try:
+        entrypoint()
+    except Exception as exc:
+        import requests
+        status = getattr(getattr(exc, 'response', None), 'status_code', None)
+        if step == 'fetch-dbd' and isinstance(exc, requests.HTTPError) and status in (401, 403, 429):
+            print(f'DBD_ACCESS_STOP http_status={status}; no automatic task retry', file=sys.stderr, flush=True)
+            raise SystemExit(77) from exc
+        raise
 
 
 if __name__ == "__main__":
-    main()
+    run_entrypoint(main, sys.argv[1] if len(sys.argv) > 1 else '')

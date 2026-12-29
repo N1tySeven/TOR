@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import requests
+import time
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
@@ -27,6 +28,10 @@ PROFILE_PATH_TEMPLATE = "/api/v1/company-profiles/info/{jp_type_code}/{jp_no}"
 COMMITTEES_PATH_TEMPLATE = "/api/v1/company-profiles/committees/{jp_type_code}/{jp_no}"
 SIGN_COMMITTEES_PATH_TEMPLATE = "/api/v1/company-profiles/committee-signs/{jp_type_code}/{jp_no}"
 DEFAULT_TIMEOUT = 30
+
+
+class ProfileNotFoundError(requests.HTTPError):
+    """The profile endpoint returned 404; distinct from an unmatched search."""
 
 
 def configure_output_encoding(stream: Any) -> None:
@@ -101,13 +106,31 @@ def _session() -> requests.Session:
     return session
 
 
+def _timed_request(operation: str, method: str, send):
+    start = time.monotonic()
+    status = None
+    error_type = None
+    try:
+        response = send()
+        status = response.status_code
+        response.raise_for_status()
+        return response
+    except Exception as exc:
+        error_type = type(exc).__name__
+        raise
+    finally:
+        event = {"event": "dbd_http_timing", "operation": operation,
+                 "method": method, "elapsed_ms": round((time.monotonic() - start) * 1000, 2),
+                 "status": status, "error_type": error_type}
+        print(json.dumps(event), file=sys.stderr, flush=True)
+
+
 def _get_id_token(client: requests.Session, timeout: int) -> str:
-    refresh = client.post(
+    refresh = _timed_request("refresh", "POST", lambda: client.post(
         BASE_URL + REFRESH_PATH,
         headers={"Accept": "application/json"},
         timeout=timeout,
-    )
-    refresh.raise_for_status()
+    ))
     token = refresh.json().get("idToken")
     if not token:
         raise RuntimeError("ระบบไม่ส่ง idToken กลับมา")
@@ -123,18 +146,32 @@ def _request_api_json(
     payload: dict[str, Any] | None = None,
     timeout: int,
 ) -> Any:
-    response = client.request(
-        method,
-        BASE_URL + path,
-        headers={
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {token}",
-        },
-        json=payload,
-        timeout=timeout,
-    )
-    response.raise_for_status()
+    if path == SEARCH_PATH:
+        operation = "search"
+    elif path.startswith("/api/v1/company-profiles/info/"):
+        operation = "profile"
+    elif path.startswith("/api/v1/company-profiles/committees/"):
+        operation = "committees"
+    elif path.startswith("/api/v1/company-profiles/committee-signs/"):
+        operation = "committee_signs"
+    else:
+        operation = "other"
+    try:
+        response = _timed_request(operation, method, lambda: client.request(
+            method,
+            BASE_URL + path,
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+            },
+            json=payload,
+            timeout=timeout,
+        ))
+    except requests.HTTPError as exc:
+        if operation == "profile" and getattr(exc.response, "status_code", None) == 404:
+            raise ProfileNotFoundError("Profile endpoint returned 404", response=exc.response) from exc
+        raise
     if response.headers.get("x-encrypted", "").lower() == "true":
         return decrypt_envelope(response.json(), token, path)
     return response.json()

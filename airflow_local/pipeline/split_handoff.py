@@ -2,6 +2,9 @@
 from __future__ import annotations
 import csv
 import hashlib
+import base64
+import time
+from http.client import IncompleteRead
 from io import BytesIO
 import json
 from pathlib import Path
@@ -49,20 +52,59 @@ class HandoffStore:
 
     def sha256(self, key):
         from minio.error import S3Error
+        from urllib3.exceptions import ProtocolError, ReadTimeoutError
         try:
-            r = self.client.get_object(self.bucket, key)
+            obj = self.client.stat_object(self.bucket, key, extra_headers={"x-amz-checksum-mode": "ENABLED"})
         except S3Error as exc:
             if exc.code == "NoSuchKey":
                 return None
             raise
-        try:
-            value = hashlib.sha256()
-            for block in r.stream(1024 * 1024):
-                value.update(block)
-            return value.hexdigest()
-        finally:
-            r.close()
-            r.release_conn()
+        # Only a native S3 full-object checksum qualifies, never user metadata
+        # or a multipart/composite ETag. Older uploads need a byte-for-byte read.
+        headers = {k.lower(): v for k, v in obj.metadata.items()}
+        checksum = headers.get("x-amz-checksum-sha256")
+        if checksum and headers.get("x-amz-checksum-type") == "FULL_OBJECT":
+            raw = base64.b64decode(checksum, validate=True)
+            if len(raw) != 32:
+                raise ValueError("Invalid S3 SHA-256 length")
+            return raw.hex()
+        if not obj.etag or obj.size < 0:
+            raise ValueError("Missing immutable S3 identity or size")
+        etag = '"' + obj.etag.strip('"') + '"'
+        value = hashlib.sha256()
+        pos = 0
+        while pos < obj.size:
+            end = min(pos + 4 * 1024 * 1024, obj.size)
+            for attempt in range(5):
+                try:
+                    r = self.client.get_object(self.bucket, key, offset=pos, length=end-pos,
+                                               request_headers={"If-Match": etag})
+                    try:
+                        if (r.status != 206 or r.headers.get("ETag") != etag
+                                or r.headers.get("Content-Range") != f"bytes {pos}-{end-1}/{obj.size}"):
+                            raise ValueError("S3 range or object changed during SHA verification")
+                        for block in r.stream(256 * 1024):
+                            if pos + len(block) > end:
+                                raise ValueError("S3 returned excess bytes")
+                            value.update(block)
+                            pos += len(block)
+                        if pos != end:
+                            raise IncompleteRead(b"", end-pos)
+                    finally:
+                        r.close()
+                        r.release_conn()
+                except (ProtocolError, IncompleteRead, ReadTimeoutError, ConnectionError) as exc:
+                    if pos == end:
+                        break
+                    if attempt == 4:
+                        raise IOError(f"S3 SHA verification interrupted: {key} at {pos}/{obj.size}") from exc
+                    print(f"S3_SHA_RESUME {key} offset={pos} retry={attempt+1}", flush=True)
+                    time.sleep(2 ** attempt)
+                else:
+                    break
+            if pos == obj.size or pos % (32 * 1024 * 1024) == 0:
+                print(f"S3_SHA_READ {key} bytes={pos}/{obj.size}", flush=True)
+        return value.hexdigest()
 
     def read(self, key):
         r = self.client.get_object(self.bucket, key)
@@ -73,10 +115,22 @@ class HandoffStore:
             r.release_conn()
 
     def put(self, key, source, content_type):
-        if isinstance(source, Path):
-            self.client.fput_object(self.bucket, key, str(source), content_type=content_type)
+        file = isinstance(source, Path)
+        size = source.stat().st_size if file else len(source)
+        options = {"content_type": content_type}
+        # A single slow PUT can outlive S3's signature time window even if the
+        # client clock is correct. Bound each signed request to 16 MiB. Only
+        # single-part uploads can advertise a full-object native checksum;
+        # multipart objects are verified by ranged readback after completion.
+        part_size = 16 * 1024 * 1024
+        options["part_size"] = part_size
+        if size <= part_size:
+            expected = digest(source) if file else sha(source)
+            options["metadata"] = {"x-amz-checksum-sha256": base64.b64encode(bytes.fromhex(expected)).decode("ascii")}
+        if file:
+            self.client.fput_object(self.bucket, key, str(source), **options)
         else:
-            self.client.put_object(self.bucket, key, BytesIO(source), len(source), content_type=content_type)
+            self.client.put_object(self.bucket, key, BytesIO(source), size, **options)
 
     def download(self, key, path):
         self.client.fget_object(self.bucket, key, str(path))

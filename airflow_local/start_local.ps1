@@ -8,6 +8,10 @@ if (-not (Test-Path -LiteralPath '.env')) {
     if ($LASTEXITCODE -ne 0) { throw 'Configuration setup failed' }
 }
 $compose = @('compose', '-f', 'docker-compose.yaml', '-f', 'portable/compose.yaml')
+if (Test-Path -LiteralPath '..\.env' -PathType Leaf) {
+    $compose += @('-f', 'portable/silo.yaml')
+    Write-Host 'SILO settings mounted read-only for live tasks; fixture uses Docker MinIO.'
+}
 docker @compose build airflow-worker
 if ($LASTEXITCODE -ne 0) { throw 'Worker image build failed' }
 docker @compose run --rm airflow-init

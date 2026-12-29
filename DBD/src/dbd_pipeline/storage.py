@@ -36,16 +36,23 @@ def materialize(manifest_path, date):
     if set(manifest['files']) != {'raw.json', 'company.json', 'profile.pdf'}:
         raise ValueError('Incomplete bundle')
     paths = {name: directory / name for name in manifest['files']}
+    hashes = {}
     for name, path in paths.items():
-        if path.resolve().parent != directory or hashlib.sha256(path.read_bytes()).hexdigest() != manifest['files'][name]:
+        if path.resolve().parent != directory:
             raise ValueError('Artifact integrity mismatch: ' + name)
+        with path.open('rb') as stream:
+            digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        if digest != manifest['files'][name]:
+            raise ValueError('Artifact integrity mismatch: ' + name)
+        hashes[name] = digest
     normalized = json.loads(paths['company.json'].read_text(encoding='utf-8'))
     from .normalization import normalize
     raw = json.loads(paths['raw.json'].read_text(encoding='utf-8'))
     if normalize(raw, tax) != normalized or fingerprint(normalized) != manifest['content_hash']:
         raise ValueError('Semantic hash mismatch')
     paths['observation.json'] = manifest_path
-    hashes = {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in paths.items()}
+    with manifest_path.open('rb') as stream:
+        hashes['observation.json'] = hashlib.file_digest(stream, 'sha256').hexdigest()
     source = 'dbd-datawarehouse'
     version = build_record_version_id(source, tax, 'dbd-bundle-v1', hashes.items())
     artifacts = tuple(RawArtifact(
@@ -79,6 +86,30 @@ def ingest(cfg, date):
     manifests = sorted(folder.glob('*/*/manifest.json'))
     if not manifests: raise ValueError('No completed observation bundles in date folder')
     sink = sink_for(cfg)
+    failed, raw_references, log_path = publish_raw(cfg, manifests, sink)
+    return finish_delivery(cfg, date, sink, failed, raw_references, log_path)
+
+
+def _safe_exception_chain(error):
+    """Record useful structured diagnostics without exception text or credentials."""
+    import re
+    chain, seen = [], set()
+    while error is not None and id(error) not in seen and len(chain) < 8:
+        seen.add(id(error))
+        item = {'type': type(error).__name__}
+        for name in ('errno', 'status', 'status_code'):
+            value = getattr(error, name, None)
+            if isinstance(value, int) and not isinstance(value, bool):
+                item[name] = value
+        code = getattr(error, 'code', None)
+        if type(error).__name__ == 'S3Error' and isinstance(code, str) and re.fullmatch(r'[A-Za-z0-9_]{1,64}', code):
+            item['code'] = code
+        chain.append(item)
+        error = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
+    return chain
+
+
+def publish_raw(cfg, manifests, sink):
     health = sink.health_check()
     if not health.healthy: raise RuntimeError('Storage health check failed')
     failed = 0
@@ -88,15 +119,24 @@ def ingest(cfg, date):
     raw_references = {}
     for i, path in enumerate(manifests, 1):
         event = {'manifest': str(path), 'endpoint': cfg['storage'].get('endpoint'),
-                 'bucket': cfg['storage'].get('bucket')}
+                 'bucket': cfg['storage'].get('bucket'), 'source_record_id': path.parent.parent.name}
+        operation = 'materialize'
+        artifact_name = None
         try:
             # A recovery folder can contain observations written before a date
             # rollover; the manifest is the authoritative logical partition.
             logical_date = manifest_date(path)
             record, paths = materialize(path, logical_date)
-            receipts = [sink.put_artifact(a, paths[a.logical_artifact_key]) for a in record.artifacts]
+            operation = 'put_artifact'
+            receipts = []
+            for artifact in record.artifacts:
+                artifact_name = artifact.logical_artifact_key
+                receipts.append(sink.put_artifact(artifact, paths[artifact_name]))
+            operation, artifact_name = 'commit_record', None
             sink.commit_record(record, receipts)
+            operation = 'verify_record'
             if not sink.verify_record(record).valid: raise ValueError('Stored verification failed')
+            operation = 'build_receipt'
             bundle = json.loads(path.read_text(encoding='utf-8'))
             raw_references[path.parent.name] = {
                 'tax_id':record.source_record_id,'raw_sha256':bundle['files']['raw.json'],
@@ -109,11 +149,17 @@ def ingest(cfg, date):
             print(f'[{i}/{len(manifests)}] {record.source_record_id} stored/verified', flush=True)
         except Exception as exc:
             failed += 1
-            event.update(status='failed', error_category=type(exc).__name__)
-            print(f'[{i}/{len(manifests)}] failed: {type(exc).__name__}', flush=True)
+            event.update(status='failed', error_category=type(exc).__name__, operation=operation,
+                         artifact=artifact_name, exception_chain=_safe_exception_chain(exc))
+            print(f'[{i}/{len(manifests)}] {event["source_record_id"]} failed: '
+                  f'{type(exc).__name__} operation={operation} artifact={artifact_name}', flush=True)
         with log_path.open('a', encoding='utf-8') as log:
             log.write(json.dumps(event, ensure_ascii=False) + '\n')
     print('Ingestion log: ' + str(log_path))
+    return failed, raw_references, log_path
+
+
+def finish_delivery(cfg, date, sink, failed, raw_references, log_path):
     if not failed and cfg['storage']['backend'] == 'minio':
         from .structured_snapshot import publish_daily
         try:
