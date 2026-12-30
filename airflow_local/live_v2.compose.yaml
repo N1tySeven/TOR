@@ -1,0 +1,58 @@
+name: egp-live-e2e-20261230
+services:
+  silo:
+    image: docker.io/pgsty/silo:RELEASE.2026-12-26T00-00-00Z
+    command: server /data --console-address ':9001'
+    environment:
+      MINIO_ROOT_USER: livee2elocal
+      MINIO_ROOT_PASSWORD: isolated-live-e2e-20261230
+    ports:
+      - '127.0.0.1:39300:9000'
+      - '127.0.0.1:39301:9001'
+    volumes: [silo-data:/data]
+    networks: [test-live]
+    healthcheck:
+      test: ['CMD','mc','ready','local']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+  runner:
+    image: egp-local-v2-isolated-test:1
+    entrypoint: ['/bin/bash','-lc']
+    command:
+      - >-
+        airflow db migrate &&
+        airflow dags test egp_batch_pipeline --dagfile-path /opt/airflow/dags/three_live_pipelines.py &&
+        airflow dags test dbd_pipeline --dagfile-path /opt/airflow/dags/three_live_pipelines.py &&
+        airflow dags test rss_pipeline --dagfile-path /opt/airflow/dags/three_live_pipelines.py
+    cpus: 2
+    mem_limit: 4g
+    shm_size: 512m
+    restart: 'no'
+    environment:
+      AIRFLOW_HOME: /home/airflow/live-e2e/20261230/airflow
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: sqlite:////home/airflow/live-e2e/20261230/airflow/airflow.db
+      AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow/dags
+      MINIO_ROOT_USER: livee2elocal
+      MINIO_ROOT_PASSWORD: isolated-live-e2e-20261230
+      LOCAL_V2_ROOT: /home/airflow/live-e2e/20261230
+      LIVE_E2E_ALLOW_UPSTREAM: 'true'
+      LIVE_E2E_DAY: '2026-12-29'
+      PYTHONPATH: /opt/repo:/opt/repo/airflow_local/pipeline:/opt/repo/DBD:/opt/repo/DBD/src:/opt/repo/DBD/ingestion_pipeline:/opt/repo/rss-source:/opt/repo/rss-source/connector
+      PYTHONDONTWRITEBYTECODE: '1'
+    volumes:
+      - ./live_v2_dags:/opt/airflow/dags:ro
+      - ./pipeline:/opt/repo/airflow_local/pipeline:ro
+      - ../EGP:/opt/repo/EGP:ro
+      - ../DBD:/opt/repo/DBD:ro
+      - ../rss-source:/opt/repo/rss-source:ro
+      - test-work:/home/airflow/live-e2e
+    networks: [test-live]
+    depends_on:
+      silo: {condition: service_healthy}
+networks:
+  test-live:
+    driver: bridge
+volumes:
+  silo-data:
+  test-work:

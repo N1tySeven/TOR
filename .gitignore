@@ -45,5 +45,8 @@ __pycache__/
 venv/
 .idea/
 .vscode/
+.superpowers/
+/experiments/local_v2_evidence/
+/experiments/artifact_v2_evidence/
 .DS_Store
 Thumbs.db

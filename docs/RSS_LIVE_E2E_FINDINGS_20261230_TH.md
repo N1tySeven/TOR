@@ -15,9 +15,9 @@
 
 ## สถานะการนำมาใช้กับ Branch Nine
 
-ใน commit นี้นำเฉพาะการปรับ client RSS เรื่อง RemoteDisconnected และตัวเลือก wait_on_429 พร้อม unit tests มาไว้ใน Nine โดยค่าปริยายของ `Live` ไม่เปลี่ยนพฤติกรรม 429 ของ pipeline เดิม ตัวเลือกนี้ต้องเปิดใช้โดย caller ที่ต้องการรอใน process
+การรวม Artifact v2 เพิ่ม Live E2E runner ที่ `airflow_local/pipeline/live_v2_runner.py` พร้อม quarantine ใน runner นี้ โดยค่าปริยายของ `Live` ไม่เปลี่ยนพฤติกรรม 429 ของ pipeline เดิม ส่วน Live E2E เปิดตัวเลือกรอ 429 เอง โปรดแยก DAG ทดสอบจาก DAG production: การรวมโค้ดไม่ได้เปิด schedule เปลี่ยน endpoint หรือย้ายข้อมูลโดยอัตโนมัติ
 
-**Quarantine ของ Live E2E ยังอยู่เฉพาะสำเนา Airflow_Testing** ใน `airflow_local/pipeline/live_v2_runner.py`; Branch Nine ยังไม่มี Live v2 runner และ dependencies ครบ อย่าเข้าใจว่า quarantine ดังกล่าวได้ถูกเชื่อมเข้ากับ DAG ของ Nine แล้ว การรวม Artifact v2 ต้องตรวจ dependencies, งานค้างของผู้ใช้, checkpoint compatibility, test แยก และขอขอบเขตที่ชัดเจนก่อน โดยไม่แทนที่ production หรือย้ายข้อมูลอัตโนมัติ
+เมื่อ resume งาน publish ค่าเริ่มต้นจะตรวจ remote อีกครั้ง ส่วน runner ทดสอบสามารถเลือกใช้ receipt เพื่อข้ามข้อมูลที่ตรวจแล้ว แต่ยังต้องผ่าน task verify ที่ตรวจ remote ก่อนสร้าง completion marker
 
 ## งานต่อที่แนะนำ
 

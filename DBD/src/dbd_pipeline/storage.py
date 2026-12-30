@@ -18,11 +18,19 @@ def sink_for(cfg):
     if storage['backend'] == 'local': return LocalFilesystemSink(PROJECT / storage['root'])
     from minio import Minio
     from urllib3 import PoolManager
+    from .s3_timing import TimingPool, JsonTimingLog
+    import os
     secret = cfg['credentials'].get('MINIO_SECRET_KEY')
     key = storage.get('access_key') or cfg['credentials'].get('MINIO_ACCESS_KEY')
     if not key or not secret: raise ValueError('Missing MinIO credentials')
-    return MinioStorageSink(Minio(storage['endpoint'], access_key=key, secret_key=secret,
-        secure=storage['secure'], http_client=PoolManager(timeout=10, retries=False)), storage['bucket'])
+    http = PoolManager(timeout=10, retries=False)
+    timing_path = cfg['state'].parent / 'logs' / f's3-timing-{os.getpid()}.jsonl'
+    # Construct the SDK with a real PoolManager, then wrap its HTTP boundary.
+    client = Minio(storage['endpoint'], access_key=key, secret_key=secret,
+                   secure=storage['secure'], http_client=http)
+    client._http = TimingPool(http, JsonTimingLog(timing_path))
+    print('DBD_S3_TIMING_LOG ' + str(timing_path), flush=True)
+    return MinioStorageSink(client, storage['bucket'])
 
 def materialize(manifest_path, date):
     directory = manifest_path.parent.resolve()
@@ -109,6 +117,41 @@ def _safe_exception_chain(error):
     return chain
 
 
+def storage_timeout_retry(call, *, operation, record_id, artifact=None, on_retry=None):
+    """Retry only nested storage timeouts; retrying put re-inspects the same blob key."""
+    import time
+    from urllib3.exceptions import TimeoutError as UrllibTimeout
+    from requests.exceptions import Timeout as RequestsTimeout
+    waits = (5, 15, 30)
+    for attempt in range(len(waits) + 1):
+        try:
+            return call()
+        except Exception as exc:
+            pending, seen, timeout = [exc], set(), False
+            while pending:
+                current = pending.pop()
+                if id(current) in seen:
+                    continue
+                seen.add(id(current))
+                if isinstance(current, (TimeoutError, UrllibTimeout, RequestsTimeout)):
+                    timeout = True
+                for nested in (current.__cause__,
+                               None if current.__suppress_context__ else current.__context__,
+                               getattr(current, 'reason', None), *current.args):
+                    if isinstance(nested, BaseException):
+                        pending.append(nested)
+            if not timeout or attempt == len(waits):
+                raise
+            event = {'event': 'storage_timeout_retry', 'status': 'retry', 'operation': operation,
+                     'source_record_id': record_id, 'artifact': artifact,
+                     'retry': attempt + 1, 'max_retries': len(waits),
+                     'wait_seconds': waits[attempt], 'exception_chain': _safe_exception_chain(exc)}
+            if on_retry:
+                on_retry(event)
+            print('DBD_STORAGE_TIMEOUT_RETRY ' + json.dumps(event), flush=True)
+            time.sleep(waits[attempt])
+
+
 def publish_raw(cfg, manifests, sink):
     health = sink.health_check()
     if not health.healthy: raise RuntimeError('Storage health check failed')
@@ -116,6 +159,9 @@ def publish_raw(cfg, manifests, sink):
     log_dir = cfg['state'].parent / 'logs'
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / ('ingest-' + uuid.uuid4().hex + '.jsonl')
+    def log_retry(event):
+        with log_path.open('a', encoding='utf-8') as log:
+            log.write(json.dumps(event, ensure_ascii=False) + '\n')
     raw_references = {}
     for i, path in enumerate(manifests, 1):
         event = {'manifest': str(path), 'endpoint': cfg['storage'].get('endpoint'),
@@ -131,11 +177,17 @@ def publish_raw(cfg, manifests, sink):
             receipts = []
             for artifact in record.artifacts:
                 artifact_name = artifact.logical_artifact_key
-                receipts.append(sink.put_artifact(artifact, paths[artifact_name]))
+                receipts.append(storage_timeout_retry(
+                    lambda: sink.put_artifact(artifact, paths[artifact_name]),
+                    operation=operation, record_id=record.source_record_id,
+                    artifact=artifact_name, on_retry=log_retry))
             operation, artifact_name = 'commit_record', None
-            sink.commit_record(record, receipts)
+            storage_timeout_retry(lambda: sink.commit_record(record, receipts),
+                                  operation=operation, record_id=record.source_record_id, on_retry=log_retry)
             operation = 'verify_record'
-            if not sink.verify_record(record).valid: raise ValueError('Stored verification failed')
+            verified = storage_timeout_retry(lambda: sink.verify_record(record),
+                operation=operation, record_id=record.source_record_id, on_retry=log_retry)
+            if not verified.valid: raise ValueError('Stored verification failed')
             operation = 'build_receipt'
             bundle = json.loads(path.read_text(encoding='utf-8'))
             raw_references[path.parent.name] = {

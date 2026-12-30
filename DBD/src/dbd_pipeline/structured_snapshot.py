@@ -86,10 +86,14 @@ def stage_snapshot(database_path, stage_root, partition, raw_references):
 
 def publish_daily(cfg, date, sink, raw_references):
     from storage.structured_snapshot import publish_sqlite
+    from .structured_io import sqlite_client, retry_policy
     database = Path(cfg['structured_output']) / (date + '.sqlite3')
     stage = Path(cfg['state']).parent / 'structured_delivery' / date
     stage.mkdir(parents=True, exist_ok=True)
     pending_path = stage / 'pending.json'
+    client = sqlite_client(sink.client)
+    retry = retry_policy(Path(cfg['state']).parent/'logs'/'structured-io.events.jsonl', date)
+    print('DBD_SQLITE_IO_CONFIG connect_timeout_seconds=30 read_timeout_seconds=120 max_retries=3', flush=True)
 
     def publish(path, manifest):
         version = path.parent.name
@@ -97,7 +101,7 @@ def publish_daily(cfg, date, sink, raw_references):
         if (not match or hashlib.sha256(path.read_bytes()).hexdigest() != match[1]
                 or hashlib.sha256(manifest.read_bytes()).hexdigest() != match[2]):
             raise ValueError('Structured pinned snapshot/manifest hash mismatch')
-        return publish_sqlite(path, manifest, sink.client, sink.bucket, date, path.parent.name)
+        return publish_sqlite(path, manifest, client, sink.bucket, date, path.parent.name, retry_io=retry)
 
     # Always finish the pinned previous delivery before staging newer same-day data.
     if pending_path.exists():
@@ -107,7 +111,16 @@ def publish_daily(cfg, date, sink, raw_references):
             raise ValueError('Invalid pending snapshot identity')
         result = publish(stage/version/'structured-data.sqlite3', stage/version/'structured-manifest.json')
         _atomic_json(stage/'latest-result.json', result)
+        completed_manifest = json.loads((stage/version/'structured-manifest.json').read_text(encoding='utf-8'))
+        observations = completed_manifest.get('observations', [])
+        same_membership = (len(observations) == len(raw_references)
+            and {row.get('observation_id') for row in observations} == set(raw_references)
+            and all(all(row.get(key) == value for key,value in raw_references[row['observation_id']].items())
+                    for row in observations))
         pending_path.unlink()
+        if same_membership:
+            print('DBD_SQLITE_PINNED_RESUMED version=' + version + ' restaged=false', flush=True)
+            return result
     path, manifest = stage_snapshot(database, stage, date, raw_references)
     _atomic_json(pending_path, {'version':path.parent.name})
     result = publish(path, manifest)

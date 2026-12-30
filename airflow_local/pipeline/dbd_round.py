@@ -32,7 +32,7 @@ def collect_with_transport_retry(collection, state, output, day, tax, **kwargs):
             time.sleep(wait)
 
 
-def dbd_groups(batch, size, *, delay=1, trust_checkpoint=False):
+def dbd_groups(batch, size, *, delay=1, trust_checkpoint=False, allow_fetch=True):
     from dbd_pipeline import collection
     from dbd_pipeline.inputs import read_input_ids, build_input_provenance, write_input_manifest
     from dbd_pipeline.registry_input import write_no_match_trace
@@ -74,6 +74,8 @@ def dbd_groups(batch, size, *, delay=1, trust_checkpoint=False):
         outcomes = read(checkpoint) if checkpoint.exists() else {}
         if not set(outcomes).issubset(group):
             raise ValueError("Checkpoint outside frozen group")
+        if not allow_fetch and set(outcomes) != set(group):
+            raise ValueError('Publish-only checkpoint incomplete; refusing fetch')
         paths = []
         renderer = None
         with ExitStack() as stack:
@@ -111,6 +113,8 @@ def dbd_groups(batch, size, *, delay=1, trust_checkpoint=False):
                 elif previous or state.latest(tax):
                     raise ValueError("Missing completed observation; refusing duplicate fetch")
                 else:
+                    if not allow_fetch:
+                        raise ValueError('Publish-only observation missing; refusing fetch')
                     if renderer is None:
                         renderer = stack.enter_context(collection._shared_renderer_factory())
                     try:
@@ -167,14 +171,15 @@ def fetch_round(batch, size, *, delay=1):
     return read(batch.summary)
 
 
-def publish_round(batch, size, sink):
+def publish_round(batch, size, sink, *, audit_raw=False):
     from dbd_pipeline.storage import materialize
+    from dbd_receipt_proofs import verified_references, require_sqlite_verification
     marker = batch.dbd / "ingestion-complete.json"
     plan_path = batch.dbd / "cleanup-plan.json"
     if not batch.summary.exists() or not read(batch.summary).get("completed"):
         raise ValueError("DBD fetch must complete before publishing")
     if not marker.exists():
-        result = deliver_round(batch, size, sink, delay=0)
+        result = deliver_round(batch, size, sink, delay=0, audit_raw=audit_raw, allow_fetch=False)
     else:
         receipt = read(marker)
         if (receipt.get("status") != "published" or receipt.get("catalog_revision") != batch.revision
@@ -182,6 +187,10 @@ def publish_round(batch, size, sink):
             raise ValueError("Invalid DBD delivery marker")
         count = sum(len(read(p)) for p in (batch.dbd / "raw-receipts").glob("*.json"))
         result = dict(status="already_stored", records=count, bucket=sink.bucket)
+    scope, verified_refs = verified_references(batch, size, sink, validate_completed_receipt)
+    require_sqlite_verification(batch, scope, verified_refs)
+    if len(verified_refs) != result['records']:
+        raise ValueError('Cleanup verified membership mismatch')
     if not plan_path.exists():
         manifests = sorted((batch.observations / batch.date).glob("*/*/manifest.json"))
         refs = {}
@@ -191,11 +200,15 @@ def publish_round(batch, size, sink):
             raise ValueError("Cleanup membership mismatch")
         targets = []
         for manifest in manifests:
-            record, _ = materialize(manifest, batch.date)
-            ref = refs.get(record.run_id)
-            if not ref or ref.get("tax_id") != record.source_record_id or not sink.verify_record(record).valid:
-                raise ValueError("Cleanup requires verified raw record")
-            targets.append({"tax": record.source_record_id, "run": record.run_id,
+            if audit_raw:
+                record, _ = materialize(manifest, batch.date)
+                if not sink.verify_record(record).valid:
+                    raise ValueError("Cleanup requires verified raw record")
+            tax, run = manifest.parent.parent.name, manifest.parent.name
+            ref = verified_refs.get(run)
+            if not ref or ref.get('tax_id') != tax:
+                raise ValueError('Cleanup requires verified receipt membership')
+            targets.append({"tax": tax, "run": run,
                             "manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest()})
         save(plan_path, {"date": batch.date, "revision": batch.revision, "targets": targets})
     plan = read(plan_path)
@@ -231,11 +244,44 @@ def publish_round(batch, size, sink):
     return result
 
 
-def deliver_round(batch, size, sink, *, delay=1):
+def validate_completed_receipt(batch, paths, refs, bucket):
+    """Validate receipt identity using small observation manifests, never raw/PDF bytes.
+
+    A valid receipt attests the earlier batch check, not current remote availability.
+    Recompute the record version from recorded hashes + observation metadata only.
+    """
+    import re
+    from core.models import build_record_version_id
+    if not isinstance(refs, dict) or set(refs) != {p.parent.name for p in paths}:
+        raise ValueError('Raw group membership mismatch')
+    for path in paths:
+        encoded=path.read_bytes()
+        meta=json.loads(encoded)
+        tax,run=path.parent.parent.name,path.parent.name
+        if (meta.get('tax_id')!=tax or meta.get('observation_id')!=run
+                or meta.get('date')!=batch.date or meta.get('schema_version')!='dbd-observation-v1'
+                or not re.fullmatch(r'[0-9]{13}',tax) or not re.fullmatch(r'[a-f0-9]{32}',run)
+                or set(meta.get('files',{}))!={'raw.json','company.json','profile.pdf'}):
+            raise ValueError('Completed observation identity mismatch')
+        hashes={**meta['files'],'observation.json':hashlib.sha256(encoded).hexdigest()}
+        if any(not isinstance(v,str) or not re.fullmatch(r'[a-f0-9]{64}',v) for v in hashes.values()):
+            raise ValueError('Invalid completed artifact hash')
+        version=build_record_version_id('dbd-datawarehouse',tax,'dbd-bundle-v1',hashes.items())
+        key=f'raw/dbd-datawarehouse/{batch.date}/{tax}/{version}/record-manifest.json'
+        ref=refs.get(run,{})
+        if (ref.get('raw_bucket')!=bucket or ref.get('tax_id')!=tax
+                or ref.get('raw_manifest_key')!=key or ref.get('raw_sha256')!=meta['files']['raw.json']
+                or ref.get('source_input')!=meta.get('source_input')):
+            raise ValueError('Raw receipt identity/hash mismatch')
+
+
+def deliver_round(batch, size, sink, *, delay=1, audit_raw=False, allow_fetch=True):
     from dbd_pipeline.storage import materialize, publish_raw
     from dbd_pipeline.sqlite_export import import_observations
     from dbd_pipeline.structured_snapshot import publish_daily
     from pipeline_runner import record_dbd_delivery, successful_bundles
+    from dbd_receipt_proofs import (context, attest, record_sqlite_verification,
+                                    verified_references, require_sqlite_verification)
 
     marker = batch.dbd / "ingestion-complete.json"
     if marker.exists():
@@ -243,25 +289,23 @@ def deliver_round(batch, size, sink, *, delay=1):
         if (receipt["status"] != "published" or receipt["catalog_revision"] != batch.revision
                 or receipt["date"] != batch.date):
             raise ValueError("Invalid DBD receipt")
+        scope, refs = verified_references(batch, size, sink, validate_completed_receipt)
+        require_sqlite_verification(batch, scope, refs)
         return dict(status="already_stored", records=len(successful_bundles(batch)), bucket=sink.bucket)
 
     cfg = dict(output=batch.observations, structured_output=batch.dbd / "structured",
                state=batch.dbd / "ingest-state.sqlite3", storage={"bucket": sink.bucket})
     references = {}
-    for number, paths in enumerate(dbd_groups(batch, size, delay=delay, trust_checkpoint=True), 1):
+    scope = context(batch, size, sink) if (batch.dbd/'round.json').exists() else None
+    for number, paths in enumerate(dbd_groups(batch, size, delay=delay, trust_checkpoint=True,
+                                             allow_fetch=allow_fetch), 1):
+        if scope is None:
+            scope = context(batch, size, sink)
         receipt = batch.dbd / "raw-receipts" / f"{number:08}.json"
         reused = receipt.exists()
         if reused:
             refs = read(receipt)
-            if not isinstance(refs, dict) or set(refs) != {p.parent.name for p in paths}:
-                raise ValueError("Raw group membership mismatch")
-            for path in paths:
-                record, _ = materialize(path, batch.date)
-                key = record.artifacts[0].storage_key.split("/artifacts/", 1)[0] + "/record-manifest.json"
-                ref = refs.get(record.run_id, {})
-                if (ref.get("raw_manifest_key") != key
-                        or ref.get("source_input") != record.source_metadata.get("source_input")):
-                    raise ValueError(f"Previously delivered DBD group {number} receipt mismatch")
+            validate_completed_receipt(batch, paths, refs, sink.bucket)
         elif paths:
             # Validate the full local group before publishing any records.
             for path in paths:
@@ -280,29 +324,36 @@ def deliver_round(batch, size, sink, *, delay=1):
                 raise ValueError("Raw receipt mismatch")
         if not reused:
             save(receipt, refs)
+        # Sidecar binds the unchanged legacy receipt to this destination/round.
+        # Adopting a legacy receipt never claims a fresh remote verification.
+        attest(batch, number, receipt, refs, scope, fresh=not reused)
         references.update(refs)
         label = "DBD_RAW_CHECKPOINT_REUSED" if reused else "DBD_RAW_VERIFIED"
         print(f"{label} batch={number} records={len(refs)} total={len(references)}", flush=True)
 
+    if scope is None:
+        scope = context(batch, size, sink)
     manifests = successful_bundles(batch)
     if len(manifests) != len(references) or {p.parent.name for p in manifests} != set(references):
         raise ValueError("DBD round membership mismatch")
     if manifests:
-        # A trusted receipt speeds resume but is not evidence that the remote
-        # record still exists. Recheck every raw record before publishing the
-        # SQLite snapshot or writing the round completion marker.
-        for index, path in enumerate(manifests, 1):
-            record, _ = materialize(path, batch.date)
-            ref = references.get(record.run_id)
-            if not ref or ref.get('tax_id') != record.source_record_id or not sink.verify_record(record).valid:
-                raise ValueError(f"Raw verification gate failed: {record.source_record_id} run={record.run_id}")
-            if index % 100 == 0 or index == len(manifests):
-                print(f"DBD_RAW_GATE_VERIFIED records={index}/{len(manifests)}", flush=True)
+        if audit_raw:
+            # Explicit audit is retained, but is not repeated on normal resume.
+            for index, path in enumerate(manifests, 1):
+                record, _ = materialize(path, batch.date)
+                ref = references.get(record.run_id)
+                if not ref or ref.get('tax_id') != record.source_record_id or not sink.verify_record(record).valid:
+                    raise ValueError(f"Raw verification gate failed: {record.source_record_id} run={record.run_id}")
+                if index % 100 == 0 or index == len(manifests):
+                    print(f"DBD_RAW_GATE_VERIFIED records={index}/{len(manifests)}", flush=True)
+        else:
+            print(f'DBD_RAW_GATE_RECEIPTS_VALIDATED records={len(references)} remote_rechecks=0', flush=True)
         if not batch.ready.exists():
             import_observations(batch.observations, cfg["structured_output"], batch.date,
                                 [p.parent for p in manifests])
             save(batch.ready, {"successful_bundles": len(manifests)})
         result = publish_daily(cfg, batch.date, sink, references)
+        record_sqlite_verification(batch, scope, references, result)
         print("DBD_SQLITE_VERIFIED " + json.dumps(result), flush=True)
     record_dbd_delivery(batch)
     return dict(status="published" if manifests else "empty", records=len(manifests), bucket=sink.bucket)

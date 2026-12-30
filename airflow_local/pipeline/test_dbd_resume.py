@@ -57,8 +57,8 @@ class ResumeTest(unittest.TestCase):
         self.sink.bucket = "dbd-test"
         self.sink.client = Objects()
 
-    def deliver(self):
-        return deliver_round(self.batch, 2, self.sink, delay=0)
+    def deliver(self, *, audit_raw=False):
+        return deliver_round(self.batch, 2, self.sink, delay=0, audit_raw=audit_raw)
 
     def test_fetch_does_not_read_entire_pdf_into_memory(self):
         original = Path.read_bytes
@@ -70,6 +70,25 @@ class ResumeTest(unittest.TestCase):
         with patch.object(Path, "read_bytes", forbid_pdf_read_bytes):
             list(dbd_groups(self.batch, 2, delay=0))
         self.assertEqual(json.loads(self.batch.summary.read_text())["processed"], 1)
+
+    def test_publish_timeout_after_blob_commit_resumes_without_fetch(self):
+        import dbd_round
+        from urllib3.exceptions import ReadTimeoutError
+        dbd_round.fetch_round(self.batch,2,delay=0)
+        original=self.sink.put_artifact
+        timed_out=[]
+        def once(artifact,path):
+            receipt=original(artifact,path)
+            if not timed_out:
+                timed_out.append(artifact.artifact_id)
+                raise ReadTimeoutError(None,'fixture','after committed blob')
+            return receipt
+        with patch.object(self.sink,'put_artifact',once), patch('time.sleep') as sleep, \
+             patch.object(collection,'collect_one',side_effect=AssertionError('duplicate fetch')):
+            result=dbd_round.publish_round(self.batch,2,self.sink)
+        self.assertEqual(result['records'],5)
+        sleep.assert_called_once_with(5)
+        self.assertTrue((self.batch.dbd/'ingestion-complete.json').exists())
 
     def test_materialize_streams_hashes_and_rejects_corruption(self):
         from dbd_pipeline.storage import materialize
@@ -148,16 +167,17 @@ class ResumeTest(unittest.TestCase):
         original_put = self.sink.put_artifact
         faulted = []
         def fail_once(artifact, path):
-            if artifact.source_record_id == IDS[1] and not faulted:
+            if artifact.source_record_id == IDS[1] and len(faulted) < 4:
                 faulted.append(True)
                 try:
-                    raise OSError(110, 'SECRET_DO_NOT_LOG')
-                except OSError as cause:
+                    raise TimeoutError(110, 'SECRET_DO_NOT_LOG')
+                except TimeoutError as cause:
                     raise MinioStorageError('upload failed for SECRET_DO_NOT_LOG') from cause
             return original_put(artifact, path)
-        with patch.object(self.sink, 'put_artifact', side_effect=fail_once):
+        with patch.object(self.sink, 'put_artifact', side_effect=fail_once), patch('time.sleep'):
             with self.assertRaisesRegex(RuntimeError, 'not verified'):
                 dbd_round.publish_round(self.batch, 2, self.sink)
+        self.assertEqual(len(faulted), 4)
         logs = list((self.batch.dbd / 'logs').glob('ingest-*.jsonl'))
         entries = [json.loads(line) for p in logs for line in p.read_text(encoding='utf-8').splitlines()]
         failure = next(e for e in entries if e['status'] == 'failed')
@@ -237,7 +257,7 @@ class ResumeTest(unittest.TestCase):
         self.assertFalse(list((self.batch.dbd / "raw-receipts").glob("*.json")))
         self.assertEqual(self.deliver()["records"], 5)
 
-    def test_resume_skips_complete_batch_but_gate_blocks_sqlite_and_cleanup(self):
+    def test_explicit_audit_blocks_sqlite_and_cleanup_when_remote_record_is_missing(self):
         from types import SimpleNamespace
         with patch.object(collection, "collect_one", self.interrupt):
             with self.assertRaises(KeyboardInterrupt):
@@ -255,13 +275,41 @@ class ResumeTest(unittest.TestCase):
         with patch.object(self.sink, "verify_record", inaccessible), \
                 patch.object(self.sink, 'put_artifact', no_prior_upload):
             with self.assertRaisesRegex(ValueError, 'Raw verification gate failed'):
-                self.deliver()
+                self.deliver(audit_raw=True)
         self.assertTrue(list(self.batch.observations.rglob('raw.json')))
         self.assertFalse(self.sink.client)
         self.assertFalse((self.batch.dbd / 'ingestion-complete.json').exists())
         self.assertFalse((self.batch.dbd / 'cleanup-complete.json').exists())
 
-    def test_missing_blob_blocks_sqlite_and_marker_until_restored(self):
+    def test_complete_receipt_skips_materialize_until_final_gate(self):
+        import dbd_pipeline.storage as storage
+        with patch.object(collection,'collect_one',self.interrupt):
+            with self.assertRaises(KeyboardInterrupt):self.deliver()
+        real_materialize=storage.materialize
+        real_publish=storage.publish_raw
+        progress=[]
+        def guard(path,day):
+            if path.parent.parent.name in IDS[:2] and not progress:
+                raise AssertionError('completed batch reread raw before resume frontier')
+            return real_materialize(path,day)
+        def publishing(*args,**kwargs):
+            progress.append(True)
+            return real_publish(*args,**kwargs)
+        with patch.object(storage,'materialize',guard),patch.object(storage,'publish_raw',publishing):
+            self.assertEqual(self.deliver()['records'],5)
+        self.assertTrue(progress)
+
+    def test_explicit_audit_detects_completed_batch_local_raw_corruption(self):
+        with patch.object(collection,'collect_one',self.interrupt):
+            with self.assertRaises(KeyboardInterrupt):self.deliver()
+        pdf=next(self.batch.observations.glob(f'{self.batch.date}/{IDS[0]}/*/profile.pdf'))
+        with pdf.open('ab') as stream:stream.write(b'corrupt')
+        with self.assertRaisesRegex(ValueError,'Artifact integrity mismatch'):
+            self.deliver(audit_raw=True)
+        self.assertFalse((self.batch.dbd/'ingestion-complete.json').exists())
+        self.assertFalse(self.sink.client)
+
+    def test_explicit_audit_blocks_sqlite_and_marker_until_missing_blob_is_restored(self):
         from dbd_pipeline.storage import materialize
         import dbd_round
         with patch.object(collection, 'collect_one', self.interrupt):
@@ -274,7 +322,7 @@ class ResumeTest(unittest.TestCase):
         self.assertTrue(blob.exists())
         blob.unlink()
         with self.assertRaisesRegex(ValueError, 'Raw verification gate failed'):
-            self.deliver()
+            self.deliver(audit_raw=True)
         self.assertFalse(self.sink.client)
         self.assertFalse((self.batch.dbd / 'ingestion-complete.json').exists())
         self.assertFalse((self.batch.dbd / 'cleanup-complete.json').exists())

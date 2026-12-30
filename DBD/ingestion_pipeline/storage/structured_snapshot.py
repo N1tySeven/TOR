@@ -78,7 +78,8 @@ def _put(client, bucket, key, payload, content_type):
     return 'stored'
 
 
-def publish_sqlite(data_path, manifest_path, client, bucket, partition, run_id, *, validate_database=None):
+def publish_sqlite(data_path, manifest_path, client, bucket, partition, run_id, *, validate_database=None,
+                   retry_io=None):
     data_path, manifest_path = Path(data_path), Path(manifest_path)
     data, manifest_bytes = data_path.read_bytes(), manifest_path.read_bytes()
     manifest = json.loads(manifest_bytes.decode('utf-8'))
@@ -126,14 +127,21 @@ def publish_sqlite(data_path, manifest_path, client, bucket, partition, run_id, 
     marker_bytes = (json.dumps(marker, sort_keys=True, indent=2) + '\n').encode()
     # Conservative cross-process identity, independent of client object addresses.
     identity = bucket + '/' + prefix
+    def transfer(call, operation, key):
+        return retry_io(call, operation=operation, object_key=key) if retry_io else call()
     with publication_lock(identity):
         # A previously committed marker must agree before any writes.
-        existing = _read(client, bucket, marker_key)
+        existing = transfer(lambda: _read(client, bucket, marker_key), 'inspect_marker', marker_key)
         if existing is not None and existing != marker_bytes:
             raise MinioStorageConflictError('Conflicting structured marker')
-        statuses = [_put(client,bucket,data_key,data,'application/vnd.sqlite3'),
-                    _put(client,bucket,manifest_key,manifest_bytes,'application/json')]
-        _put(client,bucket,marker_key,marker_bytes,'application/json')
+        # Retry the complete inspect/put/readback operation. A timeout after
+        # remote commit will read and reuse identical bytes, never blindly PUT.
+        statuses = [transfer(lambda: _put(client,bucket,data_key,data,'application/vnd.sqlite3'),
+                             'put_and_verify', data_key),
+                    transfer(lambda: _put(client,bucket,manifest_key,manifest_bytes,'application/json'),
+                             'put_and_verify', manifest_key)]
+        transfer(lambda: _put(client,bucket,marker_key,marker_bytes,'application/json'),
+                 'put_and_verify', marker_key)
     return {'status':'stored' if 'stored' in statuses else 'already_stored','prefix':prefix,
             'data_key':data_key,'data_sha256':digest,'manifest_key':manifest_key,
             'manifest_sha256':manifest_hash,'marker_key':marker_key,
