@@ -1,0 +1,66 @@
+name: egp-artifact-v2-lab
+
+services:
+  object-store:
+    image: docker.io/pgsty/silo:RELEASE.2026-12-26T00-00-00Z
+    command: server /data --console-address ":9001"
+    env_file:
+      - ${ARTIFACT_V2_LAB_ENV:?Set ARTIFACT_V2_LAB_ENV to a dedicated lab env file}
+    ports:
+      - "127.0.0.1:39100:9000"
+      - "127.0.0.1:39101:9001"
+    volumes:
+      - artifact_v2_silo_lab_data:/data
+    networks:
+      - artifact_v2_lab
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+
+  airflow-test:
+    profiles: ["airflow-test"]
+    build:
+      context: ..
+      dockerfile: airflow_local/artifact_v2_lab.Dockerfile
+    image: egp-artifact-v2-airflow-test:3.4.1
+    entrypoint: ["/bin/bash"]
+    command:
+      - -lc
+      - >-
+        mkdir -p "$$AIRFLOW_HOME" && airflow db migrate &&
+        airflow dags test artifact_v2_fixture_e2e "2026-12-30T00:00:00+07:00"
+        --dagfile-path /opt/airflow/dags/artifact_v2_fixture_e2e.py
+    env_file:
+      - ${ARTIFACT_V2_LAB_ENV:?Set ARTIFACT_V2_LAB_ENV to a dedicated lab env file}
+    environment:
+      AIRFLOW_HOME: /tmp/airflow-artifact-v2-e2e
+      AIRFLOW__CORE__EXECUTOR: SequentialExecutor
+      AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow/dags
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: sqlite:////tmp/airflow-artifact-v2-e2e/airflow.db
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - ./artifact_v2_lab_dags:/opt/airflow/dags:ro
+      - ./pipeline:/opt/repo/airflow_local/pipeline:ro
+      - artifact_v2_airflow_test_work_v2:/home/airflow/artifact-v2-e2e
+      - ../EGP:/opt/repo/EGP:ro
+      - ../DBD/src:/opt/repo/DBD/src:ro
+      - ../DBD/ingestion_pipeline:/opt/repo/DBD/ingestion_pipeline:ro
+      - ../rss-source/connector:/opt/repo/rss-source/connector:ro
+      - ../rss-source/ingestion_model:/opt/repo/rss-source/ingestion_model:ro
+      - ../rss-source/rss_pipeline:/opt/repo/rss-source/rss_pipeline:ro
+    networks:
+      - artifact_v2_lab
+    depends_on:
+      object-store:
+        condition: service_healthy
+
+networks:
+  artifact_v2_lab:
+    driver: bridge
+
+volumes:
+  artifact_v2_silo_lab_data:
+  artifact_v2_airflow_test_work_v2:

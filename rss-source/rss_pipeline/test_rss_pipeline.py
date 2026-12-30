@@ -1,9 +1,10 @@
 from pathlib import Path
+from datetime import datetime
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
-from rss_pipeline.feed import Live
+from rss_pipeline.feed import ICT, Live, Pause
 from rss_pipeline.run import Fixtures, execute
 from rss_pipeline.state import plan_queries, plan_subdept_queries
 from storage.local_filesystem import LocalFilesystemSink
@@ -32,9 +33,12 @@ class RssPipelineTest(unittest.TestCase):
         resp.__enter__.return_value = resp
         resp.__exit__.return_value = False
 
+        # The transport is simulated: keep this request-format test independent
+        # of the host's actual time without changing the production window gate.
         with patch.object(live.session, "get", return_value=resp) as mock_get, patch(
             "rss_pipeline.feed.time.sleep"
-        ):
+        ), patch("rss_pipeline.feed.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 30, 17, 5, tzinfo=ICT)
             live.feed(
                 {
                     "day": "2026-11-01",
@@ -65,6 +69,18 @@ class RssPipelineTest(unittest.TestCase):
 
             live.get("https://process.gprocurement.go.th/demo.pdf")
             self.assertGreater(live.next_doc, 0.0)
+
+    def test_closed_window_pauses_before_any_http_request(self):
+        live = Live()
+        with patch("rss_pipeline.feed.datetime", wraps=datetime) as clock, patch.object(
+            live.session, "get", side_effect=AssertionError("HTTP must not run in closed window")
+        ):
+            clock.now.return_value = datetime(2026, 12, 30, 9, 0, tzinfo=ICT)
+            with self.assertRaises(Pause) as caught:
+                live.feed({"day": "2026-12-29", "dept_id": "0304", "type": "15"})
+            self.assertEqual(str(caught.exception), "window")
+            self.assertEqual(caught.exception.delay, 28861.0)
+            self.assertEqual(live.next_rss, 0.0)
 
     def test_subdept_drilldown_dedupes_and_improves_coverage(self):
         class DrilldownFixtures(Fixtures):

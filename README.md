@@ -1,5 +1,8 @@
 # e-GP / DBD Data Pipeline
 
+On branch **Airflow_Testing**, start with the [isolated Artifact v2 testing guide](docs/AIRFLOW_TESTING_BRANCH_TH.md).
+The fixture/live test stacks are separate from the original runtime below; live E2E is not yet certified complete.
+
 Portable Apache Airflow development stack with three independently triggered DAGs:
 
 - `egp_batch_pipeline`: monthly CSV collection, cleaning, publishing and identifier registration.

@@ -1,0 +1,51 @@
+name: egp-local-v2-isolated
+services:
+  silo:
+    image: docker.io/pgsty/silo:RELEASE.2026-12-26T00-00-00Z
+    command: server /data --console-address ':9001'
+    environment:
+      MINIO_ROOT_USER: localv2fixture
+      MINIO_ROOT_PASSWORD: localv2-fixture-only-829154
+    ports:
+      - '127.0.0.1:39200:9000'
+      - '127.0.0.1:39201:9001'
+    volumes: [silo-data:/data]
+    networks: [isolated]
+    healthcheck:
+      test: ['CMD','mc','ready','local']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+  test:
+    image: egp-local-v2-isolated-test:1
+    build:
+      context: ..
+      dockerfile: airflow_local/local_v2.Dockerfile
+    entrypoint: ['/bin/bash','-lc']
+    command: ['airflow db migrate && airflow dags test egp_batch_pipeline --dagfile-path /opt/airflow/dags/three_pipelines.py && airflow dags test dbd_pipeline --dagfile-path /opt/airflow/dags/three_pipelines.py && airflow dags test rss_pipeline --dagfile-path /opt/airflow/dags/three_pipelines.py']
+    environment:
+      AIRFLOW_HOME: /tmp/local-v2-airflow
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: sqlite:////tmp/local-v2-airflow/airflow.db
+      AIRFLOW__CORE__EXECUTOR: SequentialExecutor
+      AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow/dags
+      MINIO_ROOT_USER: localv2fixture
+      MINIO_ROOT_PASSWORD: localv2-fixture-only-829154
+      LOCAL_V2_ROOT: /home/airflow/local-v2/current
+      PYTHONPATH: /opt/repo:/opt/repo/airflow_local/pipeline:/opt/repo/DBD:/opt/repo/DBD/src:/opt/repo/DBD/ingestion_pipeline:/opt/repo/rss-source:/opt/repo/rss-source/connector
+      PYTHONDONTWRITEBYTECODE: '1'
+    volumes:
+      - ./local_v2_dags:/opt/airflow/dags:ro
+      - ./pipeline:/opt/repo/airflow_local/pipeline:ro
+      - ../EGP:/opt/repo/EGP:ro
+      - ../DBD:/opt/repo/DBD:ro
+      - ../rss-source:/opt/repo/rss-source:ro
+      - test-work:/home/airflow/local-v2
+    networks: [isolated]
+    depends_on:
+      silo: {condition: service_healthy}
+networks:
+  isolated:
+    internal: true
+volumes:
+  silo-data:
+  test-work:

@@ -1,5 +1,8 @@
 # Data Pipeline — 3 DAG + Common Identifier Registry
 
+สำหรับ branch **Airflow_Testing** ให้อ่าน [คู่มือชุดทดสอบ Artifact v2 แยก](docs/AIRFLOW_TESTING_BRANCH_TH.md) ก่อน
+ชุด fixture/live แยกจาก runtime เดิมด้านล่าง และยังไม่ถือว่า live E2E ผ่านจนกว่าจะตรวจผลจริงครบ
+
 ชุดสำหรับ transfer และทดสอบบนเครื่อง Windows เครื่องอื่น ใช้ Docker Desktop แบบ Linux containers, Docker Compose v2 และ Python 3.11 ขึ้นไป ไม่รวมฐานข้อมูล, volume, log, output, ผลทดสอบจากเครื่องเดิม หรือ credentials จริง
 
 ## 1. เริ่มต้น

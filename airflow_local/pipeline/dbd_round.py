@@ -231,6 +231,37 @@ def publish_round(batch, size, sink):
     return result
 
 
+def validate_completed_receipt(batch, paths, refs, bucket):
+    """Validate receipt identity using small observation manifests, never raw/PDF bytes.
+
+    Raw and remote verification remains mandatory at the final SQLite gate.
+    Recompute the record version from recorded hashes + observation metadata only.
+    """
+    import re
+    from core.models import build_record_version_id
+    if not isinstance(refs, dict) or set(refs) != {p.parent.name for p in paths}:
+        raise ValueError('Raw group membership mismatch')
+    for path in paths:
+        encoded=path.read_bytes()
+        meta=json.loads(encoded)
+        tax,run=path.parent.parent.name,path.parent.name
+        if (meta.get('tax_id')!=tax or meta.get('observation_id')!=run
+                or meta.get('date')!=batch.date or meta.get('schema_version')!='dbd-observation-v1'
+                or not re.fullmatch(r'[0-9]{13}',tax) or not re.fullmatch(r'[a-f0-9]{32}',run)
+                or set(meta.get('files',{}))!={'raw.json','company.json','profile.pdf'}):
+            raise ValueError('Completed observation identity mismatch')
+        hashes={**meta['files'],'observation.json':hashlib.sha256(encoded).hexdigest()}
+        if any(not isinstance(v,str) or not re.fullmatch(r'[a-f0-9]{64}',v) for v in hashes.values()):
+            raise ValueError('Invalid completed artifact hash')
+        version=build_record_version_id('dbd-datawarehouse',tax,'dbd-bundle-v1',hashes.items())
+        key=f'raw/dbd-datawarehouse/{batch.date}/{tax}/{version}/record-manifest.json'
+        ref=refs.get(run,{})
+        if (ref.get('raw_bucket')!=bucket or ref.get('tax_id')!=tax
+                or ref.get('raw_manifest_key')!=key or ref.get('raw_sha256')!=meta['files']['raw.json']
+                or ref.get('source_input')!=meta.get('source_input')):
+            raise ValueError('Raw receipt identity/hash mismatch')
+
+
 def deliver_round(batch, size, sink, *, delay=1):
     from dbd_pipeline.storage import materialize, publish_raw
     from dbd_pipeline.sqlite_export import import_observations
@@ -253,15 +284,7 @@ def deliver_round(batch, size, sink, *, delay=1):
         reused = receipt.exists()
         if reused:
             refs = read(receipt)
-            if not isinstance(refs, dict) or set(refs) != {p.parent.name for p in paths}:
-                raise ValueError("Raw group membership mismatch")
-            for path in paths:
-                record, _ = materialize(path, batch.date)
-                key = record.artifacts[0].storage_key.split("/artifacts/", 1)[0] + "/record-manifest.json"
-                ref = refs.get(record.run_id, {})
-                if (ref.get("raw_manifest_key") != key
-                        or ref.get("source_input") != record.source_metadata.get("source_input")):
-                    raise ValueError(f"Previously delivered DBD group {number} receipt mismatch")
+            validate_completed_receipt(batch, paths, refs, sink.bucket)
         elif paths:
             # Validate the full local group before publishing any records.
             for path in paths:
