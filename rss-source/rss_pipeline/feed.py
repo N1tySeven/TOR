@@ -1,5 +1,7 @@
 import re
 import time
+import logging
+from http.client import RemoteDisconnected
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit, urljoin
@@ -20,6 +22,21 @@ RSS_HEADERS = {
     "Accept-Language": "th-TH,th;q=0.9,en;q=0.8",
     "Referer": "https://www.gprocurement.go.th/",
 }
+
+
+def remote_disconnected(exc):
+    pending, seen = [exc], set()
+    while pending:
+        value = pending.pop()
+        if id(value) in seen:
+            continue
+        seen.add(id(value))
+        if isinstance(value, RemoteDisconnected):
+            return True
+        if isinstance(value, BaseException):
+            pending.extend(value.args)
+            pending.extend((value.__cause__, value.__context__))
+    return False
 
 
 def allowed_url(url):
@@ -55,17 +72,21 @@ class Pause(Exception):
 
 
 class Live:
-    def __init__(self, rss_interval=2.5, doc_interval=0.5):
+    def __init__(self, rss_interval=2.5, doc_interval=0.5, wait_on_429=False):
         self.session = requests.Session()
         self.session.headers.update(RSS_HEADERS)
         self.rss_interval = rss_interval
         self.doc_interval = doc_interval
         self.next_rss = 0.0
         self.next_doc = 0.0
+        self.wait_on_429 = wait_on_429
 
     def get(self, url):
         is_rss = "EPROCRssFeedWeb" in url
-        for _ in range(5):
+        disconnect_retries = 0
+        rate_limit_retries = 0
+        redirects = 0
+        while redirects < 5:
             if not allowed_url(url):
                 raise ValueError("blocked URL")
             next_at = self.next_rss if is_rss else self.next_doc
@@ -80,22 +101,38 @@ class Live:
                 self.next_rss = time.monotonic() + self.rss_interval
             else:
                 self.next_doc = time.monotonic() + self.doc_interval
-            with self.session.get(
-                url, timeout=(10, 30), allow_redirects=False, stream=True, verify=True
-            ) as r:
-                if r.is_redirect:
-                    url = urljoin(url, r.headers["Location"])
-                    continue
-                if r.status_code == 429:
-                    raise Pause(retry_seconds(r.headers.get("Retry-After"), 1), "429")
-                if r.status_code != 200:
-                    raise requests.HTTPError(str(r.status_code))
-                buf = bytearray()
-                for block in r.iter_content(65536):
-                    buf.extend(block)
-                    if len(buf) > 128 * 1024 * 1024:
-                        raise ValueError("response too large")
-                return bytes(buf)
+            try:
+                with self.session.get(
+                    url, timeout=(10, 30), allow_redirects=False, stream=True, verify=True
+                ) as r:
+                    if r.is_redirect:
+                        url = urljoin(url, r.headers["Location"])
+                        redirects += 1
+                        continue
+                    if r.status_code == 429:
+                        raise Pause(retry_seconds(r.headers.get("Retry-After"), 1), "429")
+                    if r.status_code != 200:
+                        raise requests.HTTPError(str(r.status_code))
+                    buf = bytearray()
+                    for block in r.iter_content(65536):
+                        buf.extend(block)
+                        if len(buf) > 128 * 1024 * 1024:
+                            raise ValueError("response too large")
+                    return bytes(buf)
+            except requests.exceptions.ConnectionError as exc:
+                if not remote_disconnected(exc) or disconnect_retries >= 3:
+                    raise
+                disconnect_retries += 1
+                delay = 5 * 2 ** (disconnect_retries - 1)
+                logging.warning("RSS remote disconnected; retry %s/3 in %ss", disconnect_retries, delay)
+                time.sleep(delay)
+            except Pause as exc:
+                if str(exc) != '429' or not self.wait_on_429 or rate_limit_retries >= 5:
+                    raise
+                rate_limit_retries += 1
+                delay = max(exc.delay, retry_seconds(None, rate_limit_retries))
+                logging.warning("RSS HTTP 429; retry %s/5 after %ss", rate_limit_retries, delay)
+                time.sleep(delay)
         raise ValueError("redirect loop")
 
     def feed(self, q):
